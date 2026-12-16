@@ -36,7 +36,7 @@ from utils import (
 )
 from theme import FONTS, apply_ttk_theme, float_key, load_fonts, set_titlebar_theme
 from icons import badge, icon
-from config import DEFAULT_SETTINGS, load_settings, save_settings
+from config import DEFAULT_SETTINGS, load_problem, load_settings, save_settings, saving_blocked
 from rules import (
     Rule, CONDITION_TYPES, CONDITION_LABELS, RulesReadError, condition_problem,
     is_safe_target_folder, load_rules, normalize_condition_value, save_rules,
@@ -49,7 +49,7 @@ import tray
 # Constants
 # ---------------------------------------------------------------------------
 APP_TITLE    = "Simple Organizer"
-APP_VERSION  = "3.6.1"
+APP_VERSION  = "3.6.2"
 MIN_W, MIN_H = 980, 720
 SIDEBAR_W    = 268
 
@@ -792,6 +792,8 @@ class SimpleOrganizerApp(tk.Tk):
         self._preview_items:  dict[str, FilePlan] = {}   # preview iid -> plan
         self._dup_paths:      dict[str, Path]     = {}   # duplicate file iid -> path
         self._schedule_pending: bool = False   # a scheduled run is waiting for the app to be idle
+        self._pending_force:    bool = False   # ... and "Organize now" was asked for meanwhile
+        self._quit_after_dialog: bool = False  # Quit chosen while a system dialog was open (#125)
         self._close_requested:  bool = False   # window closed while a task was running
         self._native_dialog:    bool = False   # the system folder picker is open
         self._dnd_enabled:      bool = False
@@ -840,8 +842,9 @@ class SimpleOrganizerApp(tk.Tk):
         self._autostart_var:  tk.BooleanVar = tk.BooleanVar(value=autostart.is_enabled())
         self._tray:           tray.TrayIcon | None = None
         self._hidden:         bool = False   # window hidden in the tray / minimised
-        self._pending_notice: tuple[str, str, str] | None = None   # shown when the window is back (#109)
-        self._pending_error:  str | None = None
+        # Shown when the window is back (#109); all of them, not only the last (#122).
+        self._pending_notices: list[tuple[str, str, str]] = []
+        self._pending_errors:  list[str] = []
         self._quitting:       bool = False   # Quit was chosen: really close
         self._hidden_hint_shown: bool = bool(self._settings.get("tray_hint_shown", False))
 
@@ -870,11 +873,19 @@ class SimpleOrganizerApp(tk.Tk):
         # M2 fix — stop scheduler cleanly on window close
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Configure>", self._on_configure)
+        self.bind("<Map>", self._on_map, add="+")
         self._poll_queue()
         self._poll_show_request()
         if not self._folder.is_dir():
             self._log(f"[WARN]  The last folder {self._folder} is not available right now "
                       "(drive unplugged or disconnected?).")
+        settings_problem = load_problem()
+        if settings_problem:   # #115
+            # no second, misleading "could not be saved" warning
+            self._settings_save_failed = saving_blocked()
+            self._log(f"[WARN]  {settings_problem}")
+            self.after(500, lambda: self._notify(
+                "Settings not loaded", settings_problem, "warning"))
         autostart.refresh()   # keep the login entry pointing at this program
         if start_minimized:
             self.after_idle(self._hide_to_background)
@@ -1054,6 +1065,11 @@ class SimpleOrganizerApp(tk.Tk):
             # request -- closing the window later must still go to the tray (#110).
             self._show_from_background()
             self._overlays[-1].lift()
+            return
+        if self._native_dialog:
+            # The system folder picker or save dialog is open and still uses
+            # the window: quit as soon as it has closed (#125).
+            self._quit_after_dialog = True
             return
         self._quitting = True
         if self._busy_flag:
@@ -1694,7 +1710,7 @@ class SimpleOrganizerApp(tk.Tk):
             if self._tray is not None and self._tray.running and self._tray.can_notify:
                 self._tray.notify(message, title)
             else:
-                self._pending_notice = (title, message, kind)
+                self._pending_notices = (self._pending_notices + [(title, message, kind)])[-20:]
             return
         if self._toast:
             self._toast.destroy()
@@ -1837,7 +1853,7 @@ class SimpleOrganizerApp(tk.Tk):
             chosen = filedialog.askdirectory(title="Select folder to organise",
                                              initialdir=initial, parent=self)
         finally:
-            self._native_dialog = False
+            self._native_dialog_closed()
         if chosen:
             self._set_folder(Path(chosen))
 
@@ -1861,14 +1877,21 @@ class SimpleOrganizerApp(tk.Tk):
         if self._recursive.get():
             self._invalidate_plan("The scan limits changed")
 
+    def _native_dialog_closed(self) -> None:
+        self._native_dialog = False
+        if self._quit_after_dialog:
+            self._quit_after_dialog = False
+            self.after_idle(self._quit_app)
+
     def _invalidate_plan(self, why: str) -> None:
         """Drop a plan that no longer matches the options or rules (#73):
         Organize must never move files according to an outdated preview."""
         if self._busy_flag:
-            # The Rules tab stays usable during a scan: its result is based on
-            # the old rules and is discarded when it arrives.
-            if not self._task_moves_files:
-                self._plan_outdated = True
+            # The Rules tab stays usable while a task runs. A scan's result is
+            # based on the old rules and is discarded when it arrives; after
+            # Trash or Commit, which keep the shown result, it is dropped then
+            # (#117). Organize, Undo and Revert clear it anyway.
+            self._plan_outdated = True
             return
         if self._scan_result is None:
             return
@@ -1876,6 +1899,12 @@ class SimpleOrganizerApp(tk.Tk):
         self._render_scan_result()
         self._status(f"{why} -- press Scan to update the preview.")
         self._log(f"[WARN]  {why} -- the preview was cleared. Scan again before organizing.")
+
+    def _drop_plan_if_outdated(self) -> None:
+        """After a task that keeps the shown scan result (#117)."""
+        if self._plan_outdated:
+            self._plan_outdated = False
+            self._invalidate_plan("The rules changed while the task was running")
 
     def _refresh_persistent_buttons(self) -> None:
         """Set every action button from the current state. While a task runs
@@ -1915,6 +1944,8 @@ class SimpleOrganizerApp(tk.Tk):
     def _on_schedule_toggle(self) -> None:
         self._apply_schedule_settings()
         self._save_settings()
+        if self._tray is not None:   # the menu's check mark is built ahead (#123)
+            self._tray.refresh()
 
     def _update_schedule_status(self) -> None:
         if not self._schedule_enabled.get():
@@ -1925,6 +1956,9 @@ class SimpleOrganizerApp(tk.Tk):
         elif risky_folder_reason(self._folder) and not self._is_approved(self._folder):
             self._schedule_status_var.set(
                 "Paused: this folder needs one manual scan and confirmation first.")
+        elif self._scan_result is not None and self._actionable_plans():
+            self._schedule_status_var.set(   # #126
+                "Waiting: the Preview shows a scan that was not organised yet.")
         else:
             mins = self._num(self._schedule_interval, "schedule_interval_minutes")
             self._schedule_status_var.set(f"Active, runs every {mins} min")
@@ -1964,14 +1998,24 @@ class SimpleOrganizerApp(tk.Tk):
         """
         if retry:
             self._schedule_pending = False
+            force, self._pending_force = force or self._pending_force, False
         elif self._schedule_pending:
-            return   # an earlier run is already waiting
+            # An earlier run is already waiting: it becomes an "Organize now"
+            # if one is asked for meanwhile, so that is not lost (#126).
+            self._pending_force = self._pending_force or force
+            if force:
+                self._notify("Organize now", "Starts as soon as the open dialog or the "
+                             "current task has finished.", "info")
+            return
         if self._close_requested or not (force or self._schedule_enabled.get()):
             return
         if self._busy_flag or self._modal_open():
             if not retry:
                 self._log("[SCHEDULE]  Postponed -- waiting for the current task "
                           "or dialog to finish.")
+                if force:
+                    self._notify("Organize now", "Starts as soon as the open dialog or the "
+                                 "current task has finished.", "info")
             self._schedule_pending = True
             self.after(2000, self._run_scheduled_organize, True, force)
             return
@@ -1993,8 +2037,18 @@ class SimpleOrganizerApp(tk.Tk):
             # A manual scan result is still shown and not organised yet: an
             # automatic scan would replace it under the user (#105). Skip this
             # run; the next interval tries again.
-            self._log("[SCHEDULE]  Skipped -- the Preview still shows a scan that "
-                      "was not organised. Organise it or scan again.")
+            if force:   # "Organize now" from the tray must never do nothing silently (#126)
+                self._log("[SCHEDULE]  Organize now skipped -- the Preview still shows a scan "
+                          "that was not organised.")
+                self._notify("Organize now skipped",
+                             "The Preview still shows a scan that was not organised. Open "
+                             "the window to organise it or scan again.", "warning")
+            else:
+                self._schedule_paused(
+                    "preview", "the Preview still shows a scan that was not organised. "
+                    "Organise it or scan again.",
+                    "The Preview shows a scan that was not organised yet. Organise it or "
+                    "scan again so automatic runs can continue.")
             return
 
         # Running again: a later pause for the same reason is reported anew.
@@ -2369,7 +2423,9 @@ class SimpleOrganizerApp(tk.Tk):
             self._log("[WARN]  The rules changed while scanning -- the result was discarded"
                       + (" and the automatic run skipped." if auto_mode else "."))
             return
-        if result.cancelled:
+        # Cancel pressed after the scan's last check but before its result
+        # arrived here still counts: never organise after it (#118).
+        if result.cancelled or (self._cancel_event is not None and self._cancel_event.is_set()):
             self._set_busy(False)
             self._set_progress(0.0)
             self._scan_result = None
@@ -2448,7 +2504,11 @@ class SimpleOrganizerApp(tk.Tk):
         result = self._scan_result
         self._clear_preview()
         self._clear_duplicates()
+        self._update_schedule_status()   # "Waiting: the Preview shows a scan ..." (#126)
         if result is None:
+            # A later skipped run because of a new scan is reported anew.
+            self._schedule_notified = {k for k in self._schedule_notified
+                                       if not k.startswith("preview:")}
             self._refresh_persistent_buttons()
             return
 
@@ -2635,7 +2695,7 @@ class SimpleOrganizerApp(tk.Tk):
                 initialdir=str(start if start.is_dir() else Path.home()), initialfile=name,
                 filetypes=[("CSV file", "*.csv"), ("All files", "*.*")])
         finally:
-            self._native_dialog = False
+            self._native_dialog_closed()
         if not target:
             return
         rows: list[list[str]] = []
@@ -2898,6 +2958,7 @@ class SimpleOrganizerApp(tk.Tk):
     def _handle_commit_done(self, errors: list[str]) -> None:
         self._set_busy(False)
         self._set_progress(100.0)
+        self._drop_plan_if_outdated()
         self._refresh_persistent_buttons()
         if errors:
             self._log(f"Commit finished with {len(errors)} error(s). See log.")
@@ -3004,7 +3065,7 @@ class SimpleOrganizerApp(tk.Tk):
                         # A dialog of a hidden window is invisible but would count
                         # as open and hold back every automatic run (#109): notify
                         # now, show the dialog when the window is opened.
-                        self._pending_error = event["value"]
+                        self._pending_errors = (self._pending_errors + [event["value"]])[-5:]
                         self._notify("Something went wrong",
                                      "Open Simple Organizer to see the details.", "error")
                     else:
@@ -3058,6 +3119,7 @@ class SimpleOrganizerApp(tk.Tk):
         if self._ensure_tray():
             self.withdraw()
             if not self._hidden_hint_shown and self._tray is not None:
+                # The tray holds this until its icon is on screen (#124).
                 self._hidden_hint_shown = True
                 self._save_settings()
                 self._tray.notify("Simple Organizer keeps running in the tray. "
@@ -3077,14 +3139,28 @@ class SimpleOrganizerApp(tk.Tk):
         if was_hidden:
             self.after_idle(self._show_pending_messages)
 
+    def _on_map(self, event: Any) -> None:
+        """The window was shown again by the desktop (taskbar, Alt+Tab), not by
+        the tray's Open: without a tray that is the only way back (#121)."""
+        if event.widget is self and self._hidden:
+            self._hidden = False
+            self.after_idle(self._show_pending_messages)
+
     def _show_pending_messages(self) -> None:
-        """Messages that came while the window was hidden (#109)."""
-        notice, self._pending_notice = self._pending_notice, None
-        error, self._pending_error = self._pending_error, None
-        if notice is not None:
-            self._notify(*notice)
-        if error is not None and not self._close_requested:
-            _showerror("Error", error, parent=self)
+        """Messages that came while the window was hidden (#109): the most
+        important one as a toast, errors in one dialog (#122)."""
+        notices, self._pending_notices = self._pending_notices, []
+        errors, self._pending_errors = self._pending_errors, []
+        if notices:
+            rank = {"error": 0, "warning": 1}
+            title, message, kind = min(notices, key=lambda n: rank.get(n[2], 2))
+            if len(notices) > 1:
+                more = len(notices) - 1
+                message += (f"\n\n{more} more message{'s' if more > 1 else ''} while the "
+                            "window was hidden -- see the log.")
+            self._notify(title, message, kind)
+        if errors and not self._close_requested:
+            _showerror("Error", "\n\n".join(dict.fromkeys(errors)), parent=self)
 
     def _handle_tray_action(self, action: str) -> None:
         if action == "open":
@@ -3099,8 +3175,6 @@ class SimpleOrganizerApp(tk.Tk):
             self._on_schedule_toggle()
             self._log("[SCHEDULE]  Auto-organize turned "
                       + ("on" if self._schedule_enabled.get() else "off") + " from the tray.")
-            if self._tray is not None:
-                self._tray.refresh()
         elif action == "quit":
             self._quit_app()
 
@@ -3320,6 +3394,7 @@ class SimpleOrganizerApp(tk.Tk):
         # Trashed files leave the duplicate groups and the organise plan, so
         # Organize never tries to move a file that is in the Trash now.
         self._prune_scan_result(gone)
+        self._drop_plan_if_outdated()
         if errors:
             self._log(f"Trash finished with {len(errors)} error(s). See log.")
             self._status(f"Trash done — {len(errors)} error(s).")

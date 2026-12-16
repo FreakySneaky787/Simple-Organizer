@@ -9,20 +9,22 @@ Linux   : ~/.config/autostart/simple-organizer.desktop (XDG autostart,
 The app starts with --minimized, so it goes straight to the tray (or the
 taskbar) and Auto-organize keeps working without a window in the way.
 is_enabled() reads the real system state, so the checkbox in the app is
-right even if the user removed the entry in Task Manager or the desktop's
-startup settings.
+right even if the user removed or disabled the entry in Task Manager,
+Settings > Startup apps or the desktop's startup settings (#127).
 """
 
 from __future__ import annotations
 
 import os
 import re
-import shlex
 import sys
 from pathlib import Path
 
 APP_NAME     = "Simple Organizer"
 RUN_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# Task Manager and Settings > Startup apps do not remove the Run value: they
+# write a 12-byte flag here, whose first byte is odd when the entry is disabled.
+APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 DESKTOP_NAME = "simple-organizer.desktop"
 DEB_LAUNCHER = "/usr/bin/simple-organizer"
 DEB_PROGRAM  = "/usr/lib/simple-organizer"
@@ -79,7 +81,11 @@ def desktop_file() -> Path:
 
 
 def _desktop_exec(args: list[str]) -> str:
-    # Desktop Entry spec: quote arguments with spaces, escape " ` $ \ inside quotes.
+    """The Exec value for args, as the Desktop Entry spec wants it (#128):
+    arguments with other characters are quoted, and " ` $ \\ inside quotes
+    get a backslash. That backslash is escaped once more by the general
+    string rule (so a literal backslash is written as four), and a literal %
+    is written as %% so it is not read as a field code."""
     out = []
     for a in args:
         if a and all(c.isalnum() or c in "-_./=+:," for c in a):
@@ -91,6 +97,50 @@ def _desktop_exec(args: list[str]) -> str:
             esc = esc.replace("\\", "\\\\").replace("%", "%%")
             out.append(f'"{esc}"')
     return " ".join(out)
+
+
+def _parse_exec(value: str) -> list[str]:
+    """The arguments of an Exec value: the reverse of _desktop_exec."""
+    # 1. General string escapes.
+    text, i = [], 0
+    while i < len(value):
+        c = value[i]
+        if c == "\\" and i + 1 < len(value):
+            nxt = value[i + 1]
+            text.append({"s": " ", "n": "\n", "t": "\t", "r": "\r"}.get(nxt, nxt))
+            i += 2
+            continue
+        text.append(c)
+        i += 1
+    # 2. Quoting rules.
+    args: list[str] = []
+    cur: list[str] = []
+    has_arg = in_quotes = False
+    i, raw = 0, "".join(text)
+    while i < len(raw):
+        c = raw[i]
+        if in_quotes:
+            if c == "\\" and i + 1 < len(raw) and raw[i + 1] in '"`$\\':
+                cur.append(raw[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_quotes = False
+            else:
+                cur.append(c)
+        elif c == '"':
+            in_quotes = has_arg = True
+        elif c in " \t":
+            if has_arg:
+                args.append("".join(cur))
+                cur, has_arg = [], False
+        else:
+            cur.append(c)
+            has_arg = True
+        i += 1
+    if has_arg:
+        args.append("".join(cur))
+    return [a.replace("%%", "%") for a in args]
 
 
 def desktop_entry() -> str:
@@ -129,14 +179,38 @@ def _winreg():   # imported lazily: the module exists only on Windows
     return winreg
 
 
+def _windows_disabled_by_user() -> bool:
+    """True if the entry was turned off in Task Manager or Settings (#127)."""
+    winreg = _winreg()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY) as key:
+            data, _ = winreg.QueryValueEx(key, APP_NAME)
+    except OSError:
+        return False
+    return isinstance(data, (bytes, bytearray)) and len(data) > 0 and bool(data[0] & 1)
+
+
+def _windows_clear_approval() -> None:
+    """Remove a "disabled" flag, so a new Run value starts the app again."""
+    winreg = _winreg()
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVED_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, APP_NAME)
+    except FileNotFoundError:
+        pass
+
+
 def _windows_enabled() -> bool:
     winreg = _winreg()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             value, _ = winreg.QueryValueEx(key, APP_NAME)
-            return bool(str(value).strip())
+            if not str(value).strip():
+                return False
     except OSError:
         return False
+    return not _windows_disabled_by_user()
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +234,7 @@ def enable() -> None:
         winreg = _winreg()
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, _windows_command())
+        _windows_clear_approval()
     elif sys.platform.startswith("linux"):
         path = desktop_file()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,6 +254,7 @@ def disable() -> None:
                 winreg.DeleteValue(key, APP_NAME)
         except FileNotFoundError:
             pass
+        _windows_clear_approval()
     elif sys.platform.startswith("linux"):
         try:
             desktop_file().unlink()
@@ -191,10 +267,7 @@ def _split_command(text: str) -> list[str]:
     if sys.platform == "win32":
         return [m.group(1) if m.group(1) is not None else m.group(2)
                 for m in re.finditer(r'"([^"]*)"|(\S+)', text)]
-    try:
-        return shlex.split(text)
-    except ValueError:
-        return text.split()
+    return _parse_exec(text)
 
 
 def current_args() -> list[str] | None:

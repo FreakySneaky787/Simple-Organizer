@@ -5,12 +5,17 @@ Storage:
   Linux/macOS : ~/.config/simple_organizer/settings.json
   Windows     : %APPDATA%/simple_organizer/settings.json
 
-Falls back to DEFAULT_SETTINGS silently on any error.
+A missing file gives DEFAULT_SETTINGS. A damaged file is moved aside
+(settings_corrupt_<time>.json) before the defaults are used; a file that exists
+but cannot be read (locked by a virus scanner or backup tool) is never saved
+over in that session (#115). load_problem() tells the app what happened.
 """
 
 import copy
 import json
 import math
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -88,27 +93,94 @@ def _coerce(key: str, value: Any) -> Any:
     return value
 
 
+# Set by load_settings(): a message for the user when settings.json could not
+# be used, and whether saving must be refused because the real file is still
+# in place and unread.
+_load_problem: str | None = None
+_save_blocked = False
+
+
+def load_problem() -> str | None:
+    """Why the last load_settings() used defaults for an existing file, or None."""
+    return _load_problem
+
+
+def saving_blocked() -> bool:
+    """True while save_settings() refuses to write (see load_settings)."""
+    return _save_blocked
+
+
+def _backup_corrupt(path: Path) -> Path | None:
+    """Move a damaged settings.json aside, never over an older backup."""
+    stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
+    backup = path.with_name(f"settings_corrupt_{stamp}.json")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"settings_corrupt_{stamp}_{counter}.json")
+        counter += 1
+    try:
+        path.replace(backup)
+        return backup
+    except OSError:
+        return None
+
+
 def load_settings() -> dict:
-    """Load settings from disk. Returns defaults on missing or corrupted file."""
+    """Load settings from disk. Returns defaults on a missing or damaged file.
+
+    A file that cannot be read is retried briefly; if it stays unreadable, or
+    a damaged file cannot be moved aside, save_settings() refuses to write
+    until the next start, so the user's settings are not replaced by defaults.
+    """
+    global _load_problem, _save_blocked
+    _load_problem, _save_blocked = None, False
     # deepcopy: the defaults contain a list that must never be shared or mutated.
     merged = copy.deepcopy(DEFAULT_SETTINGS)
     try:
         path = get_settings_path()
-        if not path.exists():
-            return merged
-        # utf-8-sig: a file saved by Notepad or PowerShell may start with a BOM.
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            return merged
-        for key, value in data.items():
-            merged[key] = _coerce(key, value) if key in DEFAULT_SETTINGS else value
     except Exception:  # noqa: BLE001
-        return copy.deepcopy(DEFAULT_SETTINGS)
+        return merged
+    raw = None
+    for attempt in range(5):
+        try:
+            raw = path.read_bytes()
+            break
+        except FileNotFoundError:
+            return merged
+        except OSError as exc:
+            if attempt == 4:
+                _save_blocked = True
+                _load_problem = (f"{path} could not be read ({exc}). Default settings are "
+                                 "used and changes are not saved until the next start.")
+                return merged
+            time.sleep(0.1)
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))   # BOM: Notepad, PowerShell
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except ValueError:   # also UnicodeDecodeError
+        backup = _backup_corrupt(path)
+        if backup is None:
+            _save_blocked = True
+            _load_problem = (f"{path} is damaged and could not be moved aside. Default "
+                             "settings are used and changes are not saved until the next start.")
+        else:
+            _load_problem = (f"{path} was damaged and was kept as {backup.name}. "
+                             "Default settings are used.")
+        return merged
+    for key, value in data.items():
+        try:
+            merged[key] = _coerce(key, value) if key in DEFAULT_SETTINGS else value
+        except Exception:  # noqa: BLE001 -- one odd value must not drop the others
+            continue
     return merged
 
 
 def save_settings(settings: dict) -> bool:
-    """Write settings dict to disk. Returns False on any write error."""
+    """Write settings dict to disk. Returns False on any write error, and
+    while the file on disk could not be read at start (#115)."""
+    if _save_blocked:
+        return False
     try:
         atomic_write_text(get_settings_path(), json.dumps(settings, indent=2))
         return True

@@ -1003,7 +1003,7 @@ def organise_files(
         manifest_ts = manifest_ts or timestamp
     journal_failed = False
 
-    def write_journal() -> None:
+    def write_journal(final: bool = False) -> None:
         nonlocal run_path, journal_failed
         if not move_log:
             return
@@ -1019,15 +1019,27 @@ def organise_files(
                     if log_callback:
                         log_callback(err)
         else:
+            failures: list[str] = []
             run_path = _write_history_run({
                 "timestamp":    timestamp,
                 "scheduled":    scheduled,
                 "folders":      folders,
-                "moves":        [{"src": m["src"], "dst": m["dst"]} for m in move_log],
+                "moves":        [{k: m[k] for k in ("src", "dst", "size", "mtime") if k in m}
+                                 for m in move_log],
                 "created_dirs": created_dirs,
                 "removed_dirs": removed_dirs,
                 "cancelled":    was_cancelled,
-            }, log_callback, path=run_path, scheduled=scheduled)
+            }, log_callback, path=run_path, scheduled=scheduled, failures=failures)
+            # Only the final write decides: an earlier flush that failed is
+            # repeated by it. Without a complete record "Undo last" would undo
+            # the run before this one (#116), so the user must be told.
+            if final and failures:
+                err = ("[ERROR]  The moved files could not be recorded in the history "
+                       f"({failures[-1]}). Undo is not available for this run"
+                       + (" (only partly)." if run_path is not None else "."))
+                errors.append(err)
+                if log_callback:
+                    log_callback(err)
 
     last_flush = time.monotonic()
     left_in_cloud = 0
@@ -1114,6 +1126,7 @@ def organise_files(
                 "dst":       str(safe_dest),
                 "final_dst": str(plan.destination),
                 "root":      str(plan.root) if plan.root else "",
+                **({} if staging else _fingerprint(safe_dest)),
             })
 
             tag = "[STAGED]" if staging else "[MOVED]"
@@ -1151,7 +1164,7 @@ def organise_files(
         removed_dirs.extend(_remove_emptied_dirs(move_log, created_dirs, log_callback))
 
     # Only written when at least one file was actually moved / staged.
-    write_journal()
+    write_journal(final=True)
     for folder, (root, blocker, count) in blocked.items():
         err = _blocked_message(root, folder, blocker, count)
         errors.append(err)
@@ -1235,14 +1248,27 @@ def _trim_runs(log_callback: Callable[[str], None] | None = None) -> None:
                 pass
 
 
+def _fingerprint(path: Path) -> dict:
+    """Size and modification time of a file that was just moved, so Undo can
+    tell it from a different file saved under the same name later (#119)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    return {"size": st.st_size, "mtime": st.st_mtime}
+
+
 def _write_history_run(
     run_data: dict,
     log_callback: Callable[[str], None] | None = None,
     when: datetime | None = None,
     path: Path | None = None,
     scheduled: bool = False,
+    failures: list[str] | None = None,
 ) -> Path | None:
     """Write a history run file and return its path.
+
+    failures, if given, gets the reason when the file could not be written.
 
     Without path a new numbered file is created and old runs are trimmed; with
     path that file is rewritten (journal flush). when is only given when a
@@ -1264,6 +1290,8 @@ def _write_history_run(
             _trim_runs(log_callback)
         return path
     except Exception as exc:
+        if failures is not None:
+            failures.append(str(exc))
         if log_callback:
             log_callback(f"[WARN]  Failed to write history: {exc}")
         return None if path is None or not path.exists() else path
@@ -1414,6 +1442,20 @@ def _later_moves(run_file: Path) -> dict[str, str]:
     return later
 
 
+def _same_file_as_moved(path: Path, entry: dict) -> bool:
+    """False if path no longer has the size or modification time the file had
+    when the run moved it (#119). Runs of older versions have no such record."""
+    size, mtime = entry.get("size"), entry.get("mtime")
+    if not isinstance(size, int) or not isinstance(mtime, (int, float)):
+        return True
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True   # the move below reports the real problem
+    # 2 s: FAT and exFAT store times in 2-second steps.
+    return st.st_size == size and abs(st.st_mtime - mtime) <= 2
+
+
 def _follow_moves(path: Path, later: dict[str, str]) -> Path | None:
     """Return where the file that was at path is now, following newer runs."""
     seen: set[str] = set()
@@ -1505,6 +1547,15 @@ def _undo_run_file(
                     "or deleted outside Simple Organizer; skipping.")
                 continue
             dst_path, followed = current, True
+
+        if not _same_file_as_moved(dst_path, entry):
+            # A different file was saved under that name after the run, or the
+            # sorted file was changed since: it is left where it is (#119).
+            err = (f"[SKIP]  {dst_path.name} in {dst_path.parent} is not the file this run "
+                   "moved (it was replaced or changed since) -- left where it is.")
+            errors.append(err)
+            log(err)
+            continue
 
         try:
             src_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1728,13 +1779,21 @@ def commit_staging(
 
     folders = sorted({str(e["root"]) for e in entries if isinstance(e, dict) and e.get("root")})
 
-    def write_journal() -> None:
+    def write_journal(final: bool = False) -> None:
         nonlocal run_path
         if move_log:
+            failures: list[str] = []
             run_path = _write_history_run(
                 {"timestamp": timestamp, "folders": folders, "moves": move_log,
                  "created_dirs": created_dirs},
-                log_callback, path=run_path)
+                log_callback, path=run_path, failures=failures)
+            if final and failures:   # #116
+                err = ("[ERROR]  The committed files could not be recorded in the history "
+                       f"({failures[-1]}). Undo is not available for this commit"
+                       + (" (only partly)." if run_path is not None else "."))
+                errors.append(err)
+                if log_callback:
+                    log_callback(err)
 
     for idx, entry in enumerate(entries, start=1):
         if progress_callback:
@@ -1778,7 +1837,8 @@ def commit_staging(
             _mkdir_tracked(final_dst.parent, created_dirs)
             safe_final = resolve_conflict(final_dst)
             safe_move(staged_path, safe_final)
-            move_log.append({"src": original, "dst": str(safe_final)})
+            move_log.append({"src": original, "dst": str(safe_final),
+                             **_fingerprint(safe_final)})
             msg = f"[COMMITTED]  {staged_path.name}  ->  {safe_final.parent.name}/"
             if safe_final.name != staged_path.name:
                 msg += f"  (renamed -> {safe_final.name})"
@@ -1809,7 +1869,7 @@ def commit_staging(
         created_dirs.remove(d)
 
     # Only written when at least one file was actually moved.
-    write_journal()
+    write_journal(final=True)
 
     _finish_staging(data.get("timestamp", timestamp), failed, log_callback)
     return errors
@@ -2005,7 +2065,7 @@ def _trash_into(resolved: Path, trash_dir: Path, original: str) -> None:
         except FileExistsError:
             continue
         dest = files_dir / name
-        if dest.exists():
+        if os.path.lexists(dest):
             os.close(fd)
             info.unlink(missing_ok=True)
             continue

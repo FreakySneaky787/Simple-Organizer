@@ -92,6 +92,10 @@ class TrayIcon:
         self._on_quit = on_quit
         self._icon: Any = None
         self._lock = threading.Lock()
+        # Notifications sent before the icon is on screen would be lost: the
+        # Windows backend has no window yet (#124). They wait for _setup.
+        self._ready = False
+        self._waiting: list[tuple[str, str]] = []
 
     @property
     def running(self) -> bool:
@@ -112,22 +116,38 @@ class TrayIcon:
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", lambda *_: self._on_quit()),
             )
+            self._ready, self._waiting = False, []
             try:
                 icon = pystray.Icon("simple_organizer", _image(), self._title, menu)
                 if sys.platform == "win32":
                     # The Windows backend runs its own message loop thread.
-                    icon.run_detached()
+                    icon.run_detached(self._setup)
                 else:
                     # Linux: the AppIndicator and GTK backends need a running
                     # GLib main loop, which run_detached() does not start --
                     # Tk has its own loop, so the menu would never react (#108).
                     # icon.run() runs that loop on its own thread; GTK is then
                     # only used from there (pystray marshals stop/notify to it).
-                    threading.Thread(target=icon.run, name="tray", daemon=True).start()
+                    threading.Thread(target=icon.run, args=(self._setup,),
+                                     name="tray", daemon=True).start()
             except Exception:  # noqa: BLE001 -- no tray on this desktop
                 return False
             self._icon = icon
             return True
+
+    def _setup(self, icon: Any) -> None:
+        """Runs on pystray's setup thread once the icon's loop has started."""
+        try:
+            icon.visible = True
+        except Exception:  # noqa: BLE001
+            pass
+        with self._lock:
+            if icon is not self._icon:
+                return   # stopped meanwhile
+            self._ready = True
+            waiting, self._waiting = self._waiting, []
+        for message, title in waiting:
+            self._show(icon, message, title)
 
     @property
     def can_notify(self) -> bool:
@@ -144,12 +164,20 @@ class TrayIcon:
                 pass
 
     def notify(self, message: str, title: str = "") -> None:
-        icon = self._icon
-        if icon is not None and getattr(icon, "HAS_NOTIFICATION", False):
-            try:
-                icon.notify(message, title or self._title)
-            except Exception:  # noqa: BLE001
-                pass
+        with self._lock:
+            icon = self._icon
+            if icon is None or not getattr(icon, "HAS_NOTIFICATION", False):
+                return
+            if not self._ready:
+                self._waiting = (self._waiting + [(message, title)])[-5:]
+                return
+        self._show(icon, message, title)
+
+    def _show(self, icon: Any, message: str, title: str) -> None:
+        try:
+            icon.notify(message, title or self._title)
+        except Exception:  # noqa: BLE001
+            pass
 
     def stop(self) -> None:
         with self._lock:

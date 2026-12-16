@@ -117,9 +117,9 @@ finally:
 class FakeIcon:
     def __init__(self, *a, **k):
         self.ran = threading.Event(); self.detached = False
-    def run(self):
+    def run(self, setup=None):
         self.ran.set()
-    def run_detached(self):
+    def run_detached(self, setup=None):
         self.detached = True
 class FakeMenu:
     SEPARATOR = object()

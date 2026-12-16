@@ -291,6 +291,10 @@ def safe_move(src: Path, dst: Path) -> None:
     Timestamps and attributes are copied on a best-effort basis: drives that
     cannot store them (FAT, exFAT, network shares) do not make the move fail.
     """
+    # os.rename replaces an existing file on Linux/macOS; lexists also sees a
+    # dangling symlink, which exists() reports as missing (#120).
+    if os.path.lexists(dst):
+        raise FileExistsError(errno.EEXIST, "The destination already exists", str(dst))
     try:
         os.rename(src, dst)
         return
@@ -374,7 +378,8 @@ def resolve_conflict(destination: Path, max_retries: int = 1000) -> Path:
     Raises RuntimeError if max_retries is exceeded (avoids an infinite loop on
     broken or adversarial filesystems).
     """
-    if not destination.exists():
+    # lexists: a dangling symlink is a name in use too (#120).
+    if not os.path.lexists(destination):
         return destination
 
     stem, suffix = split_name(destination.name)
@@ -382,7 +387,7 @@ def resolve_conflict(destination: Path, max_retries: int = 1000) -> Path:
 
     for counter in range(1, max_retries + 1):
         candidate = parent / f"{stem}_{counter}{suffix}"
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
 
     raise RuntimeError(
