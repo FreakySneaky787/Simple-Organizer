@@ -44,7 +44,7 @@ main._showerror = lambda title, message, parent: errors_shown.append(message)
 
 app = main.SimpleOrganizerApp()
 app.update()
-check("title shows 3.6.1", app.title().endswith("v3.6.1"), app.title())
+check("title shows the version", app.title().endswith(f"v{main.APP_VERSION}"), app.title())
 
 # ---------- #109 messages while hidden ----------
 fake = FakeTray()
@@ -69,11 +69,11 @@ check("#109 hidden: the error is notified", any("went wrong" in t.lower() for t,
 # Without system notifications the message waits for the window.
 fake.can_notify = False
 app._notify("Folder organised", "All files were moved.")
-check("#109 no notifications: message kept", app._pending_notice is not None)
+check("#109 no notifications: message kept", bool(app._pending_notices))
 app._show_from_background()
 pump(app, 0.5)
 check("#109 shown again: the waiting error dialog appears", errors_shown == ["Boom"], errors_shown)
-check("#109 shown again: the waiting message is shown", app._pending_notice is None and app._toast is not None)
+check("#109 shown again: the waiting message is shown", not app._pending_notices and app._toast is not None)
 
 # ---------- #110 Quit while a dialog is open ----------
 app._overlays.append(main.tk.Toplevel(app))

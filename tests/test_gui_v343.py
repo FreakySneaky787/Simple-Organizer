@@ -102,7 +102,7 @@ check("#24 skipped run shows one notification", len(toasts) == 1 and not app._bu
 app._notify = real_notify
 app._approve(folder)
 app._save_settings()
-check("#24 status becomes Active after confirming", app._schedule_status_var.get().startswith("Active"))
+check("#24 status becomes Active after confirming", app._schedule_status_var.get().startswith(("Active", "Waiting")))  # Waiting: an unorganised scan is shown (#126)
 check("#24 approval stored in settings.json",
       os.path.normcase(str(folder)) in [os.path.normcase(f) for f in config.load_settings()["approved_folders"]])
 app._schedule_enabled.set(False)
