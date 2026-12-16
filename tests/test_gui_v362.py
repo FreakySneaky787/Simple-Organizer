@@ -23,9 +23,9 @@ def pump(app, seconds, until=lambda: False):
     while time.monotonic() < end:
         try:
             app.update()
+            if until():
+                return True
         except Exception:   # the window was destroyed
-            return True
-        if until():
             return True
         time.sleep(0.01)
     return False
@@ -59,6 +59,7 @@ check("title shows the version", app.title().endswith(f"v{main.APP_VERSION}"), a
 work = APPDATA / "work"
 work.mkdir()
 app._folder = work.resolve()
+app._approve(app._folder)   # a temp folder counts as unusual
 
 # ---------- #117 rules changed during Trash or Commit ----------
 for name, finish in (("Trash", lambda: app._handle_trash_done([], 0, [])),

@@ -2958,7 +2958,6 @@ class SimpleOrganizerApp(tk.Tk):
     def _handle_commit_done(self, errors: list[str]) -> None:
         self._set_busy(False)
         self._set_progress(100.0)
-        self._drop_plan_if_outdated()
         self._refresh_persistent_buttons()
         if errors:
             self._log(f"Commit finished with {len(errors)} error(s). See log.")
@@ -2969,6 +2968,7 @@ class SimpleOrganizerApp(tk.Tk):
             self._log("Staging committed -- all files moved to final destinations.")
             self._status("Commit complete.")
             self._notify("Staging committed", "Staged files are in their final folders.")
+        self._drop_plan_if_outdated()   # last, so its "press Scan" stays in the status bar
 
     def _confirm_and_revert(self) -> None:
         if self._busy_flag:
@@ -3394,7 +3394,6 @@ class SimpleOrganizerApp(tk.Tk):
         # Trashed files leave the duplicate groups and the organise plan, so
         # Organize never tries to move a file that is in the Trash now.
         self._prune_scan_result(gone)
-        self._drop_plan_if_outdated()
         if errors:
             self._log(f"Trash finished with {len(errors)} error(s). See log.")
             self._status(f"Trash done — {len(errors)} error(s).")
@@ -3404,6 +3403,7 @@ class SimpleOrganizerApp(tk.Tk):
             self._log(f"{count} file(s) moved to Trash successfully.")
             self._status(f"Done — {count} file(s) moved to Trash.")
             self._notify("Moved to Trash", f"{count} duplicate file(s) can be restored from the Trash.")
+        self._drop_plan_if_outdated()   # last, so its "press Scan" stays in the status bar
 
     # =========================================================================
     # Context menus

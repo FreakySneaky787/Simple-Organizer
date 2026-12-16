@@ -40,22 +40,22 @@ All guarantees: [Safety](https://github.com/FreakySneaky787/Simple-Organizer/wik
 
 ### Windows 10 / 11
 
-1. Download `simple_organizer_windows_v3.6.1.zip` from the [latest release](https://github.com/FreakySneaky787/Simple-Organizer/releases/latest)
+1. Download `simple_organizer_windows_v3.6.2.zip` from the [latest release](https://github.com/FreakySneaky787/Simple-Organizer/releases/latest)
 2. Extract it and double-click `simple_organizer.exe` — no installation needed
 3. If SmartScreen warns: right-click → **Properties** → **Unblock** (the exe is not code-signed yet)
 
 The `.sha256` file on the release page is the checksum of the exe:
 
 ```powershell
-Get-FileHash simple_organizer_windows_v3.6.1\simple_organizer.exe -Algorithm SHA256
+Get-FileHash simple_organizer_windows_v3.6.2\simple_organizer.exe -Algorithm SHA256
 ```
 
 ### Linux
 
-**Debian 12+, Ubuntu, Simple OS:** download `simple-organizer_3.6.1_all.deb` from the [latest release](https://github.com/FreakySneaky787/Simple-Organizer/releases/latest) and install it — it appears in the app menu:
+**Debian 12+, Ubuntu, Simple OS:** download `simple-organizer_3.6.2_all.deb` from the [latest release](https://github.com/FreakySneaky787/Simple-Organizer/releases/latest) and install it — it appears in the app menu:
 
 ```bash
-sudo apt install ./simple-organizer_3.6.1_all.deb
+sudo apt install ./simple-organizer_3.6.2_all.deb
 ```
 
 **Other distributions** — run it from source (Python 3.10+ with Tkinter):
@@ -96,6 +96,20 @@ macOS is not supported.
 Questions? See the [FAQ and Troubleshooting](https://github.com/FreakySneaky787/Simple-Organizer/wiki/FAQ-and-Troubleshooting).
 
 ---
+
+## What's New in v3.6.2
+
+Bug-fix release — fixes from a code review of v3.6.1 (#115 – #128):
+
+- **Settings are never lost:** a settings file that is locked for a moment (virus scanner, backup tool) or damaged is no longer replaced by the defaults — a damaged file is kept as `settings_corrupt_<time>.json`, and a locked one is not saved over (#115)
+- **History:** if a run cannot be recorded (disk full), you are told, instead of a later Undo undoing the run before it (#116)
+- **Undo** leaves a file alone that was replaced or changed after the run, instead of moving it (#119)
+- A rule changed during Trash or Commit clears the outdated Preview, so Organize never uses the old rules (#117); Cancel during an automatic scan can no longer be lost (#118)
+- **Linux:** a broken symlink in a target folder is no longer replaced (#120); a `%` in the program path no longer breaks the login entry (#128 — thanks to @jay23606 for #129)
+- **Background mode:** messages and errors appear again after the window is restored from the taskbar (#121); a warning is no longer replaced by a later success message (#122); the tray's Auto-organize check mark stays right (#123); the one-time tray hint appears on Windows (#124); Quit while the folder picker is open waits for it (#125); Organize now and automatic runs say why they wait for an unorganised Preview (#126)
+- **Windows:** Start at login shows the right state after the entry was turned off in Task Manager, and ticking it again turns it back on (#127)
+
+Full notes: [Release v3.6.2](https://github.com/FreakySneaky787/Simple-Organizer/releases/tag/v3.6.2)
 
 ## What's New in v3.6.1
 
