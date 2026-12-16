@@ -86,6 +86,9 @@ def _desktop_exec(args: list[str]) -> str:
             out.append(a)
         else:
             esc = a.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$")
+            # The file stores Exec as a string, where each backslash is doubled again;
+            # a literal % is a field code unless written as %%.
+            esc = esc.replace("\\", "\\\\").replace("%", "%%")
             out.append(f'"{esc}"')
     return " ".join(out)
 
