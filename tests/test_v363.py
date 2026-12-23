@@ -28,7 +28,8 @@ def fresh(*parts):
 def organise(d, **scan_options):
     errors = organizer.organise_files(organizer.scan_folder(d, **scan_options).plans,
                                       remove_empty_dirs=True)
-    return errors, organizer.list_undo_history(limit=1)[0]["file_path"]
+    newest = organizer.list_undo_history(limit=1)   # empty if nothing ever moved
+    return errors, (newest[0]["file_path"] if newest else None)
 
 def moves_left(run):
     return len(json.loads(run.read_text(encoding="utf-8"))["moves"]) if run.exists() else 0
@@ -256,6 +257,85 @@ check("valid rules: nothing to report", rules.load_rules(problems := []) is not 
 for b in rule_backups():
     b.unlink()
 rules.save_rules([])
+
+# ---------- folders whose names differ only in case, on a file system that ignores case ----------
+def folder_ignoring_case():
+    """A fresh folder on a file system that ignores case: the temp folder on
+    Windows and macOS; on Linux a folder given in SO_TEST_CASEFOLD_DIR (an
+    exFAT or NTFS drive, or a tmpfs mounted with casefold). None without one."""
+    for place in (os.environ.get("SO_TEST_CASEFOLD_DIR"), str(APPDATA)):
+        if not place:
+            continue
+        folder = Path(place) / "so363_Case"
+        try:
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True)
+            if (Path(place) / "SO363_CASE").is_dir():
+                return folder.resolve()
+            folder.rmdir()
+        except OSError:
+            continue
+    return None
+
+def files_in(folder):
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+
+case_dir = folder_ignoring_case()
+if case_dir is None:
+    print("SKIP folders that differ only in case (no file system that ignores case; "
+          "set SO_TEST_CASEFOLD_DIR to a folder on one)")
+else:
+    d = case_dir / "category"
+    (d / "MUSIC" / "Artist").mkdir(parents=True)
+    (d / "MUSIC" / "song.mp3").write_text("s")
+    (d / "MUSIC" / "Artist" / "track.mp3").write_text("t")
+    (d / "new.mp3").write_text("n")
+    for _ in range(2):   # what Auto-organize does at every interval
+        organise(d, recursive=True)
+    check("MUSIC is the Music folder: its files keep their names and sub-folders",
+          files_in(d) == ["MUSIC/Artist/track.mp3", "MUSIC/new.mp3", "MUSIC/song.mp3"], files_in(d))
+
+    rules.save_rules([Rule("bills", True, "name_pattern", "bill*", "Invoices")])
+    d = case_dir / "rule"
+    (d / "INVOICES" / "2025").mkdir(parents=True)
+    (d / "INVOICES" / "2025" / "bill.pdf").write_text("b")
+    (d / "INVOICES" / "bill_old.pdf").write_text("o")
+    for _ in range(2):
+        organise(d, recursive=True)
+    check("INVOICES is the rule folder Invoices: its files stay as they are",
+          files_in(d) == ["INVOICES/2025/bill.pdf", "INVOICES/bill_old.pdf"], files_in(d))
+
+    # Not only A-Z: such a file system also reads "STRASSE" as "Straße".
+    rules.save_rules([Rule("street", True, "name_pattern", "plan*", "Straße")])
+    d = case_dir / "sharp_s"
+    (d / "STRASSE" / "2025").mkdir(parents=True)
+    (d / "STRASSE" / "2025" / "plan.pdf").write_text("p")
+    if (d / "Straße").is_dir():
+        for _ in range(2):
+            organise(d, recursive=True)
+        check("STRASSE is the rule folder Straße: its files stay as they are",
+              files_in(d) == ["STRASSE/2025/plan.pdf"], files_in(d))
+    else:
+        print("SKIP STRASSE / Straße (this file system tells them apart)")
+    rules.save_rules([])
+    shutil.rmtree(case_dir, ignore_errors=True)
+
+# ---------- a target folder that is a link to the folder the file is in ----------
+d = fresh("link_to_own_folder")
+(d / "Photos").mkdir()
+(d / "Photos" / "a.jpg").write_text("a")
+try:
+    os.symlink(str(d / "Photos"), str(d / "Images"), target_is_directory=True)
+    have_links = True
+except (OSError, NotImplementedError):
+    have_links = False
+if have_links:
+    for _ in range(2):
+        organise(d, recursive=True)
+    check("Images links to the file's own folder: the file keeps its name",
+          files_in(d / "Photos") == ["a.jpg"], files_in(d / "Photos"))
+else:
+    print("SKIP link to the file's own folder (creating symlinks needs Developer Mode on Windows)")
 
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)

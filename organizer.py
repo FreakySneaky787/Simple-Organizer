@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -68,6 +69,39 @@ JOURNAL_FLUSH_SECONDS = 2.0
 _CATEGORY_NAMES: frozenset[str] = frozenset(CATEGORY_MAP.keys())
 # Compared with os.path.normcase: on Windows "images" is the Images folder (#94).
 _CATEGORY_KEYS: frozenset[str] = frozenset(os.path.normcase(n) for n in _CATEGORY_NAMES)
+
+
+def _fold(name: str) -> str:
+    """A key that is equal for names a file system ignoring case may read as
+    one ("MUSIC" and "Music", "STRASSE" and "Straße"). Only a first filter:
+    _same_dir asks the file system."""
+    return unicodedata.normalize("NFD", name.casefold())
+
+
+_CATEGORY_BY_FOLD: dict[str, str] = {_fold(n): n for n in _CATEGORY_NAMES}
+
+
+def _same_dir(a: str | Path, b: str | Path) -> bool:
+    """True if both paths lead to the same existing folder.
+
+    On a file system that ignores case "MUSIC" and "Music" are one folder.
+    Under Linux (exFAT or NTFS drive, network share) the names cannot tell:
+    os.path.normcase changes nothing there.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _is_category_dir(root: str, entry: os.DirEntry) -> bool:
+    """True if entry, a folder directly inside root, is a category folder:
+    named like one, or the folder a category name leads to ("MUSIC" on a
+    file system that ignores case)."""
+    if os.path.normcase(entry.name) in _CATEGORY_KEYS:
+        return True
+    category = _CATEGORY_BY_FOLD.get(_fold(entry.name))
+    return category is not None and _same_dir(entry.path, os.path.join(root, category))
 
 
 def _names_root(root: Path, target: str) -> bool:
@@ -373,6 +407,9 @@ def _iter_files_recursive(
         left_alone = [0]
 
     abs_excluded = {os.path.normcase(p) for p in _ALWAYS_EXCLUDED_ABS | excluded_abs_paths}
+    # A folder spelled in another case is only the same folder if the file
+    # system says so (see _same_dir).
+    excluded_by_fold = {_fold(p): p for p in abs_excluded}
 
     deadline:     float                  = time.monotonic() + scan_timeout
     dirs_visited: int                    = 0
@@ -433,9 +470,12 @@ def _iter_files_recursive(
                         continue
                     if entry.name in excluded_dirs:
                         continue
-                    if depth == 0 and os.path.normcase(entry.name) in _CATEGORY_KEYS:
+                    if depth == 0 and _is_category_dir(current_str, entry):
                         continue
                     if os.path.normcase(entry.path) in abs_excluded:
+                        continue
+                    other = excluded_by_fold.get(_fold(entry.path))
+                    if other is not None and _same_dir(entry.path, other):
                         continue
                     if os.path.exists(os.path.join(entry.path, ".git")):
                         repos.append(entry.name)
@@ -493,7 +533,7 @@ def _files_in_sorted_folders(
             for entry in it:
                 try:
                     if (not _is_link(entry) and entry.is_dir(follow_symlinks=False)
-                            and os.path.normcase(entry.name) in _CATEGORY_KEYS):
+                            and _is_category_dir(str(root), entry)):
                         folders.append(Path(entry.path))
                 except OSError:
                     continue
@@ -672,6 +712,7 @@ def scan_folder(
     movable = frozenset(os.path.normcase(str(f)) for f in all_files)
     in_the_way: dict[Path, Path] = {}   # target folder -> scanned file at its place
     blocked: dict[Path, int] = defaultdict(int)
+    in_place: dict[tuple[Path, Path], bool] = {}   # (folder of a file, its target folder)
     last_pct = -1
 
     for idx, file_path in enumerate(all_files, start=1):
@@ -715,7 +756,13 @@ def scan_folder(
                 continue
 
             destination    = target_dir / file_path.name
-            already_placed = (file_path.parent == target_dir)
+            # Also when the target is the folder the file is in under another
+            # name (other spelling, a link): moving the file "there" would
+            # rename it to name_1 at every run.
+            pair = (file_path.parent, target_dir)
+            if pair not in in_place:
+                in_place[pair] = pair[0] == pair[1] or _same_dir(*pair)
+            already_placed = in_place[pair]
             try:
                 size = file_path.stat().st_size
             except OSError:
