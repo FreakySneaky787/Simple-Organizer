@@ -367,6 +367,36 @@ check("scan from the folder above: the program folders are left alone too",
       == ["me/Downloads/.hidden.pdf", "me/Downloads/a.pdf", "me/Projects/.notes/note.txt"],
       [p.source.relative_to(users).as_posix() for p in from_above.plans])
 
+# ---------- nor does a scan move the hidden files directly in the home folder ----------
+users = fresh("users_dotfiles")
+home = users / "me"
+(home / "Downloads").mkdir(parents=True)
+for name in (".bashrc", ".gitconfig", "notes.txt", "Downloads/.hidden.pdf"):
+    (home / name).write_text("x")
+
+def planned_in(folder, **options):
+    result = organizer.scan_folder(folder, include_hidden=True, **options)
+    return sorted(p.source.relative_to(folder).as_posix() for p in result.plans), result.notes
+
+Path.home = classmethod(lambda cls: home)   # never the real home folder
+try:
+    top, top_notes = planned_in(home)
+    deep, deep_notes = planned_in(home, recursive=True)
+    above, _ = planned_in(users, recursive=True)
+    inside, _ = planned_in(home / "Downloads")
+finally:
+    Path.home = real_home
+check("home folder with hidden files: .bashrc and .gitconfig are not planned", top == ["notes.txt"], top)
+check("... nor with Scan subdirectories; hidden files in its folders still are",
+      deep == ["Downloads/.hidden.pdf", "notes.txt"], deep)
+check("... nor in a scan from the folder above",
+      above == ["me/Downloads/.hidden.pdf", "me/notes.txt"], above)
+check("a folder inside the home folder: its hidden files are planned as before",
+      inside == [".hidden.pdf"], inside)
+check("home folder with hidden files: the scan names the files it left alone",
+      any(".bashrc" in n for n in top_notes) and any(".bashrc" in n for n in deep_notes),
+      (top_notes, deep_notes))
+
 # ---------- automatic runs leave a file alone that was changed a moment ago ----------
 def names(plans):
     return sorted(p.source.name for p in plans)

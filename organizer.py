@@ -363,11 +363,15 @@ def _is_link(entry: os.DirEntry) -> bool:
 
 
 def _keep_file(entry: os.DirEntry, include_hidden: bool, counter: list[int],
-               downloads: set[str] | None = None) -> bool:
+               downloads: set[str] | None = None,
+               home_hidden: list[str] | None = None) -> bool:
     """Decide whether a regular file entry is organised; counts the ones left alone.
 
     downloads collects the (normcase'd) final paths of running downloads: a
     browser may already have created that file, empty (Firefox does).
+    home_hidden is given for the entries directly inside the home folder and
+    collects the names of the hidden ones, which are left alone: they are the
+    settings of programs (.bashrc, .gitconfig), not files to sort.
     """
     hidden, system = _entry_flags(entry)
     if hidden and not include_hidden:
@@ -378,7 +382,25 @@ def _keep_file(entry: os.DirEntry, include_hidden: bool, counter: list[int],
         if target and downloads is not None:
             downloads.add(os.path.normcase(target))
         return False
+    if hidden and home_hidden is not None:
+        home_hidden.append(entry.name)
+        return False
     return True
+
+
+def _home_key() -> str:
+    """The home folder as a normcase'd path; "" if it cannot be told."""
+    try:
+        return os.path.normcase(str(Path.home().resolve()))
+    except (OSError, RuntimeError):
+        return ""
+
+
+def _home_note(names: list[str], one: str, many: str) -> str:
+    """The log line for hidden entries of the home folder that were left alone."""
+    shown = ", ".join(sorted(names)[:5]) + (" ..." if len(names) > 5 else "")
+    return (f"[SKIP]  {_plural(len(names), one, many)} of your home folder left alone -- "
+            f"programs keep their settings there: {shown}")
 
 
 def _changed_recently(path: Path, seconds: float) -> bool:
@@ -415,9 +437,9 @@ def _iter_files_recursive(
     Symlinks and junctions are never followed. /proc and /sys are
     unconditionally excluded. Category folders directly inside root are
     skipped to prevent re-processing organised files. Sub-folders that are Git
-    repositories are left alone as a whole, and so are the hidden folders
-    directly inside the home folder (.config, .ssh, AppData ...): programs
-    keep their settings and keys there. excluded_abs_paths: absolute
+    repositories are left alone as a whole, and so are the hidden folders and
+    files directly inside the home folder (.config, .ssh, AppData, .bashrc
+    ...): programs keep their settings and keys there. excluded_abs_paths: absolute
     directory paths (compared case-insensitively on Windows) that are always
     skipped -- used to protect the app's own folders.
     """
@@ -436,11 +458,9 @@ def _iter_files_recursive(
     too_deep:     int                    = 0
     repos:        list[str]              = []
     program_dirs: list[str]              = []
+    program_files: list[str]             = []
     stack:        list[tuple[str, int]]  = [(str(root.resolve()), 0)]
-    try:
-        home_key = os.path.normcase(str(Path.home().resolve()))
-    except (OSError, RuntimeError):
-        home_key = ""
+    home_key:     str                    = _home_key()
 
     def log(msg: str) -> None:
         if log_callback:
@@ -458,6 +478,7 @@ def _iter_files_recursive(
 
             current_str, depth = stack.pop()
             dirs_visited += 1
+            in_home = os.path.normcase(current_str) == home_key
 
             if dirs_visited > max_dirs:
                 log(f"[LIMIT]  More than {max_dirs:,} folders -- scan stopped. "
@@ -484,7 +505,8 @@ def _iter_files_recursive(
                     continue
 
                 if is_file:
-                    if _keep_file(entry, include_hidden, left_alone, downloads):
+                    if _keep_file(entry, include_hidden, left_alone, downloads,
+                                  program_files if in_home else None):
                         yield Path(entry.path)
                 elif is_dir:
                     hidden, system = _entry_flags(entry)
@@ -493,7 +515,7 @@ def _iter_files_recursive(
                     # with a custom icon, so that is not a reason to skip.
                     if hidden and (system or not include_hidden):
                         continue
-                    if hidden and os.path.normcase(current_str) == home_key:
+                    if hidden and in_home:
                         # "Include hidden files" is about the user's files, not
                         # about ~/.ssh or AppData.
                         program_dirs.append(entry.name)
@@ -524,16 +546,26 @@ def _iter_files_recursive(
             log(f"[SKIP]  {_plural(len(repos), 'Git repository', 'Git repositories')} "
                 f"left alone: {shown}")
         if program_dirs:
-            shown = ", ".join(sorted(program_dirs)[:5]) + (" ..." if len(program_dirs) > 5 else "")
-            log(f"[SKIP]  {_plural(len(program_dirs), 'hidden folder', 'hidden folders')} of "
-                f"your home folder left alone -- programs keep their settings there: {shown}")
+            log(_home_note(program_dirs, "hidden folder", "hidden folders"))
+        if program_files:
+            log(_home_note(program_files, "hidden file", "hidden files"))
 
 
 def _iter_files_top_level(
     root: Path, include_hidden: bool, left_alone: list[int],
     downloads: set[str] | None = None,
+    log_callback: Callable[[str], None] | None = None,
 ) -> Generator[Path, None, None]:
-    """Yield the regular files directly inside root (no recursion)."""
+    """Yield the regular files directly inside root (no recursion).
+
+    If root is the home folder, its hidden files are left alone (see _keep_file).
+    """
+    home_hidden: list[str] | None = None
+    try:
+        if os.path.normcase(str(root.resolve())) == _home_key():
+            home_hidden = []
+    except (OSError, RuntimeError):
+        pass
     with os.scandir(str(root)) as it:
         for entry in it:
             try:
@@ -541,8 +573,10 @@ def _iter_files_top_level(
                     continue
             except OSError:
                 continue
-            if _keep_file(entry, include_hidden, left_alone, downloads):
+            if _keep_file(entry, include_hidden, left_alone, downloads, home_hidden):
                 yield Path(entry.path)
+    if home_hidden and log_callback:
+        log_callback(_home_note(home_hidden, "hidden file", "hidden files"))
 
 
 # ---------------------------------------------------------------------------
@@ -704,7 +738,8 @@ def scan_folder(
                 )
             )
         else:
-            all_files = list(_iter_files_top_level(root, include_hidden, left_alone, downloads))
+            all_files = list(_iter_files_top_level(root, include_hidden, left_alone, downloads,
+                                                   note))
     except PermissionError as exc:
         result.errors.append(f"Permission denied reading {root}: {exc}")
         return result
