@@ -122,6 +122,79 @@ check("file named like its own folder next to a rule folder: back under its own 
       (d / "Others").is_file() and sorted(os.listdir(d)) == ["Others", "a.xyz"], sorted(os.listdir(d)))
 rules.save_rules([])
 
+# ---------- staging: a manifest that cannot be read is never replaced ----------
+manifest = organizer.STAGING_MANIFEST_FILE
+
+def staged():
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    return sorted(Path(e["src"]).name for e in data["entries"])
+
+def stage(d):
+    logs: list[str] = []
+    errors = organizer.organise_files(organizer.scan_folder(d).plans, staging=True,
+                                      log_callback=logs.append)
+    return errors, logs
+
+class locked:
+    """The manifest is held by a virus scanner or backup tool: its first
+    `reads` reads fail, and so does moving it away while `moves` is set."""
+    def __init__(self, reads=0, moves=False):
+        self.reads, self.moves = reads, moves
+    def __enter__(self):
+        self.real = Path.read_bytes, Path.read_text, Path.replace
+        def read(real):
+            def method(path, *args, **kwargs):
+                if path == manifest and self.reads > 0:
+                    self.reads -= 1
+                    raise PermissionError(13, "The process cannot access the file")
+                return real(path, *args, **kwargs)
+            return method
+        def replace(path, target):
+            if path == manifest and self.moves:
+                raise PermissionError(13, "The process cannot access the file")
+            return self.real[2](path, target)
+        Path.read_bytes, Path.read_text, Path.replace = read(self.real[0]), read(self.real[1]), replace
+    def __exit__(self, *exc):
+        Path.read_bytes, Path.read_text, Path.replace = self.real
+
+def backups():
+    return sorted(manifest.parent.glob("staging_manifest_corrupt_*.json"))
+
+d = fresh("stage_locked")
+(d / "first.pdf").write_text("1")
+errs, _ = stage(d)
+check("(setup) the first file is staged", errs == [] and staged() == ["first.pdf"], errs)
+(d / "second.jpg").write_text("2")
+with locked(reads=99, moves=True):
+    errs, logs = stage(d)
+check("locked manifest: the staging run reports it", len(errs) == 1 and "manifest" in errs[0], errs)
+check("locked manifest: nothing is staged", (d / "second.jpg").exists(), os.listdir(d))
+check("locked manifest: the file staged before keeps its entry", staged() == ["first.pdf"], staged())
+check("locked manifest: no backup is claimed", not backups()
+      and not any("corrupt" in line for line in logs), logs)
+with locked(reads=2, moves=True):
+    errs, _ = stage(d)
+check("manifest locked for a moment: the run waits and goes on",
+      errs == [] and staged() == ["first.pdf", "second.jpg"], (errs, staged()))
+errs = organizer.revert_staging()
+check("both staged files can be reverted", errs == [] and not manifest.exists()
+      and sorted(os.listdir(d)) == ["first.pdf", "second.jpg"], (errs, os.listdir(d)))
+
+d = fresh("stage_damaged")
+(d / "third.pdf").write_text("3")
+manifest.write_text("{ broken", encoding="utf-8")
+with locked(moves=True):
+    errs, logs = stage(d)
+check("damaged manifest that cannot be moved aside: nothing is staged",
+      len(errs) == 1 and (d / "third.pdf").exists(), (errs, os.listdir(d)))
+check("damaged manifest that cannot be moved aside: it is not replaced",
+      manifest.read_text(encoding="utf-8") == "{ broken")
+errs, logs = stage(d)
+check("damaged manifest: kept as a backup, the run goes on", errs == [] and staged() == ["third.pdf"]
+      and [b.read_text(encoding="utf-8") for b in backups()] == ["{ broken"], (errs, backups()))
+check("damaged manifest: the log names the backup", any(b.name in line for b in backups() for line in logs), logs)
+organizer.revert_staging()
+
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)
 sys.exit(1 if fails else 0)

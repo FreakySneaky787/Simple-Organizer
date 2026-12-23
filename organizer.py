@@ -999,7 +999,15 @@ def organise_files(
     # Journal: written every JOURNAL_FLUSH_SECONDS and at the end.
     run_path: Path | None = None
     if staging:
-        manifest_ts, staged_before = _read_staging_manifest(log_callback)
+        try:
+            manifest_ts, staged_before = _read_staging_manifest(log_callback)
+        except OSError as exc:
+            # Before any file is moved: a new manifest would not list the
+            # files that are staged already.
+            err = f"[ERROR]  {exc} Nothing was staged -- try again in a moment."
+            if log_callback:
+                log_callback(err)
+            return [err]
         manifest_ts = manifest_ts or timestamp
     journal_failed = False
 
@@ -1761,25 +1769,41 @@ def _read_staging_manifest(
 ) -> tuple[str | None, list[dict]]:
     """Return (timestamp, entries) of the current manifest, or (None, []) if there is none.
 
-    Entries whose staged file no longer exists are dropped. An unreadable
-    manifest is moved aside instead of being overwritten.
+    Entries whose staged file no longer exists are dropped. A damaged manifest
+    is moved aside instead of being overwritten.
+
+    Raises OSError if the manifest exists but cannot be read (held by a virus
+    scanner or backup tool; retried briefly), or is damaged and cannot be
+    moved aside. The caller must then not write a manifest: that would drop
+    the entries of the files staged so far, and Commit and Revert would no
+    longer know them.
     """
-    if not STAGING_MANIFEST_FILE.exists():
-        return None, []
+    raw = b""
+    for attempt in range(5):
+        try:
+            raw = STAGING_MANIFEST_FILE.read_bytes()
+            break
+        except FileNotFoundError:
+            return None, []
+        except OSError as exc:
+            if attempt == 4:
+                raise OSError(f"The staging manifest could not be read ({_reason(exc)}).") from exc
+            time.sleep(0.1)
     try:
-        data = json.loads(STAGING_MANIFEST_FILE.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
         entries = [e for e in data.get("entries", []) if _staged_file_exists(e)]
         return data.get("timestamp"), entries
-    except Exception as exc:  # noqa: BLE001
-        backup = STAGING_MANIFEST_FILE.with_name(
-            f"staging_manifest_corrupt_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.json")
+    except Exception as exc:  # noqa: BLE001 -- not a manifest: invalid JSON or not an object
+        backup = resolve_conflict(STAGING_MANIFEST_FILE.with_name(
+            f"staging_manifest_corrupt_{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.json"))
         try:
             STAGING_MANIFEST_FILE.replace(backup)
-        except OSError:
-            pass
+        except OSError as move_exc:
+            raise OSError("The staging manifest is damaged and could not be moved aside "
+                          f"({_reason(move_exc)}).") from move_exc
         if log_callback:
-            log_callback(f"[WARN]  Staging manifest was unreadable ({exc}); "
-                         f"backed up to {backup.name}.")
+            log_callback(f"[WARN]  Staging manifest was damaged ({exc}); "
+                         f"kept as {backup.name}.")
         return None, []
 
 
