@@ -35,7 +35,8 @@ from utils import (
     split_name,
     xdg_base_dir,
 )
-from rules import RulesReadError, load_rules, apply_rules, is_safe_target_folder
+from rules import (RulesDamagedError, RulesReadError, load_rules, apply_rules,
+                   is_safe_target_folder)
 
 # ---------------------------------------------------------------------------
 # Paths  (cross-platform via get_data_dir())
@@ -277,6 +278,9 @@ class ScanResult:
     total_files:      int              = 0
     total_bytes:      int              = 0   # size of all files that would move
     cancelled:        bool             = False   # the user pressed Cancel (#89)
+    # Set when this scan found rules.json damaged (it is moved aside then): the
+    # app warns once, since from the next scan on there are no rules.
+    rules_problem:    str              = ""
 
 
 # ---------------------------------------------------------------------------
@@ -565,8 +569,13 @@ def scan_folder(
                 "history) and is never organised.")
             return result
 
+    rule_notes: list[str] = []
     try:
-        active_rules = load_rules()
+        active_rules = load_rules(rule_notes)
+    except RulesDamagedError as exc:
+        result.rules_problem = str(exc)
+        result.errors.append(f"{exc} Scan stopped so no file is sorted without your rules.")
+        return result
     except RulesReadError as exc:
         result.errors.append(
             f"{exc} -- scan stopped so no file is sorted without your rules. "
@@ -577,6 +586,8 @@ def scan_folder(
             f"Rules could not be loaded ({exc}) -- scan stopped so no file is sorted "
             "without your rules.")
         return result
+
+    result.errors.extend(rule_notes)   # entries of rules.json that are not valid rules
 
     # Folders the rules sort into hold files that are already organised: a
     # recursive scan skips them like the category folders (#85).

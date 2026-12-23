@@ -76,11 +76,18 @@ check("unreadable rules file not moved away", rules.RULES_FILE.exists())
 r_err = scan_folder(root)
 check("scan stops when rules unreadable", not r_err.plans and r_err.errors, r_err.errors)
 rules.RULES_FILE = real
-# corrupt JSON -> backup, no overwrite of older backups
+# corrupt JSON -> backup and an error that says so, no overwrite of older backups
+def reported_as_damaged() -> bool:
+    try:
+        load_rules()
+    except RulesReadError:
+        return True
+    return False
 real.write_text("{not json")
-check("corrupt rules -> []", load_rules() == [])
+check("corrupt rules are reported, not read as 'no rules'", reported_as_damaged())
+check("corrupt rules -> [] once they are moved aside", load_rules() == [])
 real.write_text("{not json either")
-load_rules()
+reported_as_damaged()
 check("two corrupt backups kept", len(list(real.parent.glob("rules_corrupt_*.json"))) == 2)
 save_rules([Rule("tgz", True, "extension", "tar.gz", "Backups/Tar")])
 

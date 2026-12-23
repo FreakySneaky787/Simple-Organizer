@@ -195,6 +195,68 @@ check("damaged manifest: kept as a backup, the run goes on", errs == [] and stag
 check("damaged manifest: the log names the backup", any(b.name in line for b in backups() for line in logs), logs)
 organizer.revert_staging()
 
+# ---------- rules.json that is damaged or has an invalid entry ----------
+rules_file = rules.RULES_FILE
+rules_file.parent.mkdir(parents=True, exist_ok=True)
+RULE = {"name": "Invoices", "enabled": True, "condition_type": "name_pattern",
+        "condition_value": "invoice*", "target_folder": "Invoices"}
+
+def rule_backups():
+    return sorted(rules_file.parent.glob("rules_corrupt_*.json"))
+
+d = fresh("rules_damaged")
+(d / "invoice_2026.pdf").write_text("x")
+damaged = json.dumps([RULE])[:-1] + ",]"   # a trailing comma left by a hand edit
+rules_file.write_text(damaged, encoding="utf-8")
+res = organizer.scan_folder(d)
+check("damaged rules: nothing is planned without the rules", res.plans == [],
+      [p.category for p in res.plans])
+check("damaged rules: the file is kept as a backup",
+      [b.read_text(encoding="utf-8") for b in rule_backups()] == [damaged], rule_backups())
+check("damaged rules: the scan names the backup",
+      any(b.name in e for b in rule_backups() for e in res.errors), res.errors)
+check("damaged rules: the app is told to warn the user",
+      any(b.name in getattr(res, "rules_problem", "") for b in rule_backups()))
+rules_file.write_text(json.dumps([RULE]), encoding="utf-8")   # repaired
+res = organizer.scan_folder(d)
+check("repaired rules: the file goes to the rule folder",
+      [p.category for p in res.plans] == ["Invoices"] and not getattr(res, "rules_problem", "x"),
+      [p.category for p in res.plans])
+
+rules_file.write_text('{"not": "a list"}', encoding="utf-8")
+try:
+    answer = rules.load_rules()
+except rules.RulesReadError as exc:
+    answer = exc
+check("damaged rules: load_rules never answers 'no rules'", isinstance(answer, rules.RulesReadError), answer)
+check("damaged rules: once it is moved aside there are no rules", rules.load_rules() == [])
+for b in rule_backups():
+    b.unlink()
+
+typo = {k: v for k, v in RULE.items() if k != "enabled"} | {"name": "Typo", "enable": True}
+rules_file.write_text(json.dumps([RULE, typo, "not a rule"]), encoding="utf-8")
+problems: list[str] = []
+try:
+    loaded = rules.load_rules(problems)
+except TypeError:   # before the fix: no way to learn about skipped entries
+    loaded = rules.load_rules()
+check("invalid entries: the valid rule still loads", [r.name for r in loaded] == ["Invoices"])
+check("invalid entries: both are reported", len(problems) == 1 and "2" in problems[0], problems)
+res = organizer.scan_folder(d)
+check("invalid entries: the scan goes on and warns", [p.category for p in res.plans] == ["Invoices"]
+      and any("rules.json" in e for e in res.errors), res.errors)
+check("invalid entries: reading makes no copy", rule_backups() == [])
+rules.save_rules(loaded)   # what the Rules tab does after every change
+check("invalid entries: saving keeps a copy that still has them",
+      len(rule_backups()) == 1 and typo in json.loads(rule_backups()[0].read_text(encoding="utf-8")),
+      rule_backups())
+rules.save_rules(loaded)
+check("valid rules: saving makes no further copy", len(rule_backups()) == 1, rule_backups())
+check("valid rules: nothing to report", rules.load_rules(problems := []) is not None and problems == [], problems)
+for b in rule_backups():
+    b.unlink()
+rules.save_rules([])
+
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)
 sys.exit(1 if fails else 0)

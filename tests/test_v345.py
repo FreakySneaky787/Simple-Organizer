@@ -36,14 +36,18 @@ for label, data in (("ANSI", json.dumps([RULE], ensure_ascii=False).encode("cp12
         loaded, exc = rules.load_rules(), None
     except Exception as e:  # noqa: BLE001
         loaded, exc = None, e
-    check(f"#52 {label} rules.json does not raise", exc is None, repr(exc))
+    check(f"#52 {label} rules.json is reported as damaged, nothing else is raised",
+          isinstance(exc, rules.RulesDamagedError), repr(exc))
     check(f"#52 {label} rules.json backed up, not lost",
           not rules.RULES_FILE.exists() and len(list(rules.RULES_FILE.parent.glob("rules_corrupt_*.json"))) == 1)
 d = fresh("x52")
 (d / "a.pdf").write_text("x")
 rules.RULES_FILE.write_bytes(json.dumps([RULE], ensure_ascii=False).encode("cp1252"))
 res = scan_folder(d)
-check("#52 scan still works with an ANSI rules.json", [p.source.name for p in res.plans] == ["a.pdf"], res.errors)
+check("#52 scan with an ANSI rules.json stops and names the backup",
+      not res.plans and any("rules_corrupt_" in e for e in res.errors), res.errors)
+res = scan_folder(d)
+check("#52 the next scan works", [p.source.name for p in res.plans] == ["a.pdf"], res.errors)
 real_load = organizer.load_rules
 organizer.load_rules = lambda: (_ for _ in ()).throw(UnicodeDecodeError("utf-8", b"\xfc", 0, 1, "x"))
 try:

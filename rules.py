@@ -47,6 +47,14 @@ class RulesReadError(OSError):
     """
 
 
+class RulesDamagedError(RulesReadError):
+    """rules.json was not a list of rules and has been moved aside.
+
+    Raised by the load that finds the damage, so it is noticed: from the next
+    load on there are no rules, and files would be sorted by extension only.
+    """
+
+
 @dataclass
 class Rule:
     name:            str
@@ -104,35 +112,55 @@ def _rule_from_dict(raw: dict) -> Rule | None:
         return None
 
 
-def _backup_corrupt_file() -> None:
-    """Move an unparseable rules.json aside (never overwriting an older backup).
-
-    Raises RulesReadError if that is not possible: returning "no rules" while
-    the corrupt file is still in place would let the next save overwrite it.
-    """
+def _backup_path() -> Path:
+    """A free name for a copy of rules.json (never an older backup's name)."""
     stamp  = datetime.now().strftime("%Y%m%dT%H%M%S")
     backup = RULES_FILE.with_name(f"rules_corrupt_{stamp}.json")
     counter = 1
     while backup.exists():
         backup = RULES_FILE.with_name(f"rules_corrupt_{stamp}_{counter}.json")
         counter += 1
+    return backup
+
+
+def _backup_corrupt_file() -> Path:
+    """Move an unparseable rules.json aside and return where it is now.
+
+    Raises RulesReadError if that is not possible: returning "no rules" while
+    the corrupt file is still in place would let the next save overwrite it.
+    """
+    backup = _backup_path()
     try:
         RULES_FILE.replace(backup)
     except OSError as exc:
         raise RulesReadError(
             f"{RULES_FILE} is damaged and could not be backed up ({exc}); "
             "it is left untouched") from exc
+    return backup
 
 
-def load_rules() -> list[Rule]:
-    """Load rules from disk. Invalid entries are skipped one by one.
+def _parse(raw: bytes) -> tuple[list[Rule], int]:
+    """The rules in the content of a rules.json, and how many of its entries
+    are not valid rules. Raises ValueError if it is not a list at all."""
+    data = json.loads(raw.decode("utf-8-sig"))   # also UnicodeDecodeError: ANSI, UTF-16
+    if not isinstance(data, list):
+        raise ValueError("not a list of rules")
+    rules = [_rule_from_dict(r) if isinstance(r, dict) else None for r in data]
+    valid = [r for r in rules if r is not None]
+    return valid, len(rules) - len(valid)
+
+
+def load_rules(problems: list[str] | None = None) -> list[Rule]:
+    """Load rules from disk. Invalid entries are skipped one by one; problems,
+    if given, gets a sentence about them for the user.
 
     The file is read as UTF-8; a byte order mark (Notepad, PowerShell) is
-    accepted. If the file is not valid UTF-8 JSON (or not a list) it is backed
-    up to rules_corrupt_<time>.json before returning [], so the next save does
-    not silently destroy it. If the file exists but cannot be read, or a
-    damaged file cannot be backed up, RulesReadError is raised instead -- that
-    must never look like "no rules".
+    accepted. If the file is not valid UTF-8 JSON (or not a list) it is moved
+    to rules_corrupt_<time>.json, so the next save does not silently destroy
+    it, and RulesDamagedError is raised -- once: after that there are no
+    rules. If the file exists but cannot be read, or a damaged file cannot be
+    moved aside, RulesReadError is raised. None of this must ever look like
+    "no rules".
     """
     if not RULES_FILE.exists():
         return []
@@ -148,15 +176,20 @@ def load_rules() -> list[Rule]:
                 raise RulesReadError(f"Could not read {RULES_FILE}: {exc}") from exc
             time.sleep(0.1)
     try:
-        data = json.loads(raw.decode("utf-8-sig"))
-    except ValueError:   # also UnicodeDecodeError: e.g. saved as ANSI or UTF-16
-        _backup_corrupt_file()
-        return []
-    if not isinstance(data, list):
-        _backup_corrupt_file()
-        return []
-    rules = [_rule_from_dict(r) for r in data if isinstance(r, dict)]
-    return [r for r in rules if r is not None]
+        rules, invalid = _parse(raw)
+    except ValueError as exc:
+        backup = _backup_corrupt_file()
+        raise RulesDamagedError(
+            f"{RULES_FILE.name} was damaged ({exc}) and is kept as {backup.name} in "
+            f"{RULES_FILE.parent} -- no rule is active now. Repair that file and name it "
+            f"{RULES_FILE.name} again, or add your rules again in the Rules tab.") from exc
+    if invalid and problems is not None:
+        entries = "1 entry" if invalid == 1 else f"{invalid} entries"
+        problems.append(
+            f"{entries} of {RULES_FILE.name} could not be read as a rule (a missing or "
+            f"mistyped key?) and {'is' if invalid == 1 else 'are'} ignored. Changing a rule "
+            "in the Rules tab removes them; a copy of the file is kept then.")
+    return rules
 
 
 def _rule_to_dict(rule: Rule) -> dict:
@@ -169,10 +202,27 @@ def _rule_to_dict(rule: Rule) -> dict:
     return data
 
 
+def _keep_unreadable_entries() -> None:
+    """Before rules.json is replaced: if it holds anything that is not a valid
+    rule (load_rules skipped it), keep a copy, since the new file will not
+    contain it. A file that cannot be read is left to the write that follows."""
+    try:
+        raw = RULES_FILE.read_bytes()
+    except OSError:
+        return
+    try:
+        if not _parse(raw)[1]:
+            return
+    except ValueError:
+        pass
+    _backup_path().write_bytes(raw)
+
+
 def save_rules(rules: list[Rule]) -> bool:
     """Persist rules to disk. Returns False on any write error."""
     try:
         RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _keep_unreadable_entries()
         atomic_write_text(RULES_FILE, json.dumps([_rule_to_dict(r) for r in rules], indent=2))
         return True
     except Exception:

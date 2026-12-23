@@ -38,7 +38,8 @@ from theme import FONTS, apply_ttk_theme, float_key, load_fonts, set_titlebar_th
 from icons import badge, icon
 from config import DEFAULT_SETTINGS, load_problem, load_settings, save_settings, saving_blocked
 from rules import (
-    Rule, CONDITION_TYPES, CONDITION_LABELS, RulesReadError, condition_problem,
+    Rule, CONDITION_TYPES, CONDITION_LABELS, RulesDamagedError, RulesReadError,
+    condition_problem,
     is_safe_target_folder, load_rules, normalize_condition_value, save_rules,
 )
 from scheduler import OrganizerScheduler
@@ -808,6 +809,7 @@ class SimpleOrganizerApp(tk.Tk):
         self._filter_job:    str | None = None
         self._undo_folder:   str = ""               # folder of the run being undone
         self._plan_outdated: bool = False           # rules changed while a scan was running
+        self._rules_note:    str = ""               # last warning about entries of rules.json
         # Files set to "Don't move" (normcase'd full paths, so they apply per
         # folder). Kept for later scans -- also automatic ones, after a restart
         # and after picking another folder and back (#101). Entries of files
@@ -2077,8 +2079,16 @@ class SimpleOrganizerApp(tk.Tk):
         """load_rules() for the Rules tab. Returns None (after telling the user)
         when rules.json exists but cannot be read right now -- editing would
         then save an empty list over the user's rules."""
+        notes: list[str] = []
         try:
-            return load_rules()
+            rules = load_rules(notes)
+        except RulesDamagedError as exc:
+            # The file has been moved aside, so the list is empty from now on:
+            # say why, and show that instead of the rules read earlier.
+            self._log(f"[WARN]  {exc}")
+            self.after(500, self._notify, "Rules damaged", str(exc), "warning")
+            self.after_idle(self._refresh_rules_tree)
+            return None
         except RulesReadError as exc:
             self._log(f"[WARN]  {exc}")
             self._notify("Rules not available",
@@ -2089,6 +2099,14 @@ class SimpleOrganizerApp(tk.Tk):
             self._notify("Rules not available",
                          "rules.json could not be loaded. See the log.", "warning")
             return None
+        # Entries that are not valid rules: once, not at every refresh of the tab.
+        note = notes[0] if notes else ""
+        if note != self._rules_note:
+            self._rules_note = note
+            if note:
+                self._log(f"[WARN]  {note}")
+                self.after(500, self._notify, "Rule entries ignored", note, "warning")
+        return rules
 
     def _refresh_rules_tree(self) -> None:
         rules = self._load_rules_checked()
@@ -2453,6 +2471,11 @@ class SimpleOrganizerApp(tk.Tk):
             self._log(note)
         for err in result.errors:
             self._log(f"[WARN]  {err}")
+        if result.rules_problem:
+            # This scan found rules.json damaged and stopped (logged above).
+            # From the next scan on there are no rules, so say it now.
+            self._notify("Rules damaged", result.rules_problem, "warning")
+            self._refresh_rules_tree()
 
         actionable = self._actionable_plans()
         skipped    = [p for p in result.plans if p.skipped]
@@ -2483,6 +2506,8 @@ class SimpleOrganizerApp(tk.Tk):
             self._status(f"Ready -- {len(actionable)} file(s) to organise.{dup_msg}")
             if not auto_mode:
                 self._notebook.select(self._preview_tab_idx)
+        elif result.rules_problem:
+            self._status("Scan stopped -- rules.json was damaged, see the log.")
         else:
             self._status(f"Nothing to organise.{dup_msg}")
             if result.duplicate_groups and not auto_mode:
