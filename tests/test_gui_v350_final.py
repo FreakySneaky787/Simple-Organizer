@@ -74,6 +74,8 @@ app._schedule_enabled.set(False)
 folder = APPDATA / "work"; folder.mkdir()
 for name in ("keep.pdf", "a.pdf", "c.jpg"):
     (folder / name).write_text(name)
+    # At rest: automatic runs wait for files that were changed a moment ago.
+    os.utime(folder / name, (time.time() - 3600, time.time() - 3600))
 app._set_folder(folder)
 scan()
 app._preview_tree.selection_set([rows_by_name()["keep.pdf"]])

@@ -367,6 +367,36 @@ check("scan from the folder above: the program folders are left alone too",
       == ["me/Downloads/.hidden.pdf", "me/Downloads/a.pdf", "me/Projects/.notes/note.txt"],
       [p.source.relative_to(users).as_posix() for p in from_above.plans])
 
+# ---------- automatic runs leave a file alone that was changed a moment ago ----------
+def names(plans):
+    return sorted(p.source.name for p in plans)
+
+d = fresh("still_written")
+(d / "big.iso").write_text("half of a download, under its final name")
+(d / "old.pdf").write_text("finished long ago")
+long_ago = time.time() - 3600
+os.utime(d / "old.pdf", (long_ago, long_ago))
+try:
+    res = organizer.scan_folder(d, quiet_seconds=organizer.QUIET_SECONDS)   # an automatic run
+    check("automatic scan: a file changed a moment ago is not planned",
+          names(res.plans) == ["old.pdf"], names(res.plans))
+    check("automatic scan: the scan says that it left a file alone", len(res.notes) == 1, res.notes)
+except (TypeError, AttributeError) as exc:
+    check("automatic scan: a file changed a moment ago is not planned", False, exc)
+check("manual scan: the file is planned as before", names(organizer.scan_folder(d).plans)
+      == ["big.iso", "old.pdf"])
+
+os.utime(d / "big.iso", (long_ago, long_ago))
+plans = organizer.scan_folder(d).plans                    # quiet at the time of the scan ...
+(d / "big.iso").write_text("the download goes on")       # ... and written again before its move
+errs = organizer.organise_files(plans, scheduled=True, quiet_seconds=organizer.QUIET_SECONDS)
+check("automatic Organize: a file written again since the scan stays where it is",
+      errs == [] and (d / "big.iso").exists() and (d / "Documents" / "old.pdf").exists(),
+      (errs, files_in(d)))
+errs = organizer.organise_files(organizer.scan_folder(d).plans)
+check("manual Organize: the file is moved as before", errs == []
+      and (d / "Disk Images" / "big.iso").exists(), (errs, files_in(d)))
+
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)
 sys.exit(1 if fails else 0)

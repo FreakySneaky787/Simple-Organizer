@@ -57,6 +57,12 @@ DAMAGED_DIR           = HISTORY_DIR / "damaged"
 MAX_HISTORY           = 20    # undoable runs kept -- separately for manual and scheduled runs
 MAX_TRIMMED           = 200
 
+# An automatic run leaves a file alone that was changed within this time: a
+# download or copy that writes under the final name (wget, curl, a torrent
+# client, the file manager) has no ".part" suffix to tell that it is running.
+# Nobody watches an automatic run, so it waits; the next run sorts the file.
+QUIET_SECONDS = 60.0
+
 # Journals (history run / staging manifest) are rewritten at most this often
 # while files are being moved, so a crash or power cut mid-run still leaves a
 # record of every file moved up to that point.
@@ -375,6 +381,18 @@ def _keep_file(entry: os.DirEntry, include_hidden: bool, counter: list[int],
     return True
 
 
+def _changed_recently(path: Path, seconds: float) -> bool:
+    """True if path was modified within the last seconds (see QUIET_SECONDS).
+
+    A date further in the future than that (wrong clock, other time zone on a
+    FAT drive) does not count, so such a file is not left alone for ever.
+    """
+    try:
+        return abs(time.time() - os.stat(path).st_mtime) < seconds
+    except OSError:
+        return False
+
+
 def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
@@ -590,11 +608,13 @@ def scan_folder(
     progress_callback: Callable[[int, int], None] | None = None,
     status_callback:   Callable[[str], None]       | None = None,
     cancel:            threading.Event | None        = None,
+    quiet_seconds:     float                         = 0.0,
 ) -> ScanResult:
     """Scan folder and return a ScanResult with file plans and duplicate groups.
 
     progress_callback receives (done, 1000): planning is the first 30 %,
-    duplicate detection the remaining 70 %.
+    duplicate detection the remaining 70 %. quiet_seconds: files changed
+    within that time are left alone (automatic runs pass QUIET_SECONDS).
     """
     result = ScanResult()
 
@@ -717,6 +737,14 @@ def scan_folder(
         result.notes.append(
             f"[SKIP]  {_plural(left_alone[0], 'file', 'files')} left alone: system files, "
             "shortcuts, temporary files or downloads that are still in progress.")
+    if quiet_seconds > 0:
+        before = len(all_files)
+        all_files = [f for f in all_files if not _changed_recently(f, quiet_seconds)]
+        if len(all_files) < before:
+            result.notes.append(
+                f"[SKIP]  {_plural(before - len(all_files), 'file', 'files')} changed within "
+                f"the last {quiet_seconds:.0f} seconds left alone -- a download or copy may "
+                "still be running. The next automatic run sorts them.")
 
     result.total_files = len(all_files)
     if result.total_files == 0:
@@ -1041,8 +1069,13 @@ def organise_files(
     cancel:            threading.Event | None = None,
     remove_empty_dirs: bool = False,
     outcome:           dict | None = None,
+    quiet_seconds:     float = 0.0,
 ) -> list[str]:
     """Execute planned file moves. Files are NEVER deleted or overwritten.
+
+    quiet_seconds: a file changed within that time is left where it is --
+    checked right before its move, since it may have been written again since
+    the scan (automatic runs pass QUIET_SECONDS).
 
     cancel stops the run after the current file (#89); the files moved so far
     stay in the history and can be undone. remove_empty_dirs removes the
@@ -1147,6 +1180,12 @@ def organise_files(
                 if log_callback:
                     log_callback(f"[SKIP]  {plan.source.name} no longer exists -- it was moved "
                                  "or deleted after the scan.")
+                continue
+            if quiet_seconds > 0 and _changed_recently(plan.source, quiet_seconds):
+                if log_callback:
+                    log_callback(f"[SKIP]  {plan.source.name} was changed a moment ago -- a "
+                                 "download or copy may still be running. The next automatic "
+                                 "run sorts it.")
                 continue
             if staging:
                 # The staging area is outside the scanned folder. Moving an

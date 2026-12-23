@@ -45,6 +45,8 @@ folder = (APPDATA / "work").resolve(); folder.mkdir()
 other = (APPDATA / "other").resolve(); other.mkdir()
 for name in ("a.pdf", "b.pdf", "c.jpg"):
     (folder / name).write_text(name)
+    # At rest: automatic runs wait for files that were changed a moment ago.
+    os.utime(folder / name, (time.time() - 3600, time.time() - 3600))
 app._set_folder(folder)
 scan(app)
 by_name = {app._preview_tree.item(i, "values")[0]: i for i in app._preview_tree.get_children()}

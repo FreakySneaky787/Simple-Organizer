@@ -1,5 +1,6 @@
 """GUI tests for the fixes from the code review of v3.6.2: a damaged rules.json
-and invalid rule entries are shown to the user."""
+and invalid rule entries are shown to the user, automatic runs leave files
+alone that are still written."""
 import json, os, shutil, sys, tempfile, time
 from pathlib import Path
 
@@ -20,13 +21,16 @@ def pump(app, seconds, until=lambda: False):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
         try:
-            app.update()
-            if until():
+            if until():   # first: update() on a destroyed window runs its left-over timers
                 return True
+            app.update()
         except Exception:   # the window was destroyed
             return True
         time.sleep(0.01)
-    return False
+    try:
+        return bool(until())
+    except Exception:
+        return True
 
 import main, autostart, rules
 
@@ -106,6 +110,42 @@ app._refresh_rules_tree()
 pump(app, 1.0)
 check("invalid entry: warned again when it comes back after a repair",
       len(warnings_about("rules.json")) == 2, notes)
+
+# ---------- automatic runs leave a file alone that was changed a moment ago ----------
+def names(plans):
+    return sorted(p.source.name for p in plans)
+
+def wait_idle():
+    pump(app, 30, until=lambda: not app._busy_flag)
+    pump(app, 0.3)
+
+rules.RULES_FILE.write_text("[]", encoding="utf-8")
+auto = (APPDATA / "auto").resolve()
+auto.mkdir()
+long_ago = time.time() - 3600
+(auto / "fresh.iso").write_text("a download that is still running, under its final name")
+(auto / "old.pdf").write_text("finished long ago")
+os.utime(auto / "old.pdf", (long_ago, long_ago))
+app._folder = auto
+app._approve(auto)
+app._start_scan(confirmed=True)
+wait_idle()
+check("manual scan: a file changed a moment ago is planned as before",
+      names(app._scan_result.plans) == ["fresh.iso", "old.pdf"], names(app._scan_result.plans))
+app._run_auto_organize(list(app._scan_result.plans))   # written again since the scan
+wait_idle()
+check("automatic Organize: the file changed a moment ago stays where it is",
+      (auto / "fresh.iso").exists() and (auto / "Documents" / "old.pdf").exists(),
+      sorted(p.name for p in auto.iterdir()))
+
+(auto / "older.txt").write_text("also finished long ago")
+os.utime(auto / "older.txt", (long_ago, long_ago))
+organised: list[list[str]] = []
+app._run_auto_organize = lambda plans: organised.append(names(plans))
+app._auto_mode = True
+app._start_scan(confirmed=True)
+wait_idle()
+check("automatic scan: only the file that is at rest is organised", organised == [["older.txt"]], organised)
 
 app._quit_app()
 pump(app, 2.0, until=lambda: not app.winfo_exists())

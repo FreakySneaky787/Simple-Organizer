@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from organizer import (
+    QUIET_SECONDS,
     FilePlan,
     ScanResult,
     commit_staging,
@@ -2405,6 +2406,8 @@ class SimpleOrganizerApp(tk.Tk):
         max_dirs       = self._num(self._max_dirs, "max_dirs", commit=True)
         scan_timeout   = self._num(self._scan_timeout, "scan_timeout", commit=True)
         use_subcats    = self._use_subcats.get()
+        # An automatic run leaves files alone that were changed a moment ago.
+        quiet          = QUIET_SECONDS if self._auto_mode else 0.0
 
         def status(msg: str) -> None:
             self._event_queue.put({"type": "status", "value": msg})
@@ -2420,7 +2423,7 @@ class SimpleOrganizerApp(tk.Tk):
                     max_dirs=max_dirs, scan_timeout=scan_timeout,
                     use_subcategories=use_subcats,
                     progress_callback=progress, status_callback=status,
-                    cancel=cancel,
+                    cancel=cancel, quiet_seconds=quiet,
                 ),
             },
             log_tab=False,
@@ -2825,6 +2828,8 @@ class SimpleOrganizerApp(tk.Tk):
         cancel = threading.Event()
         remove_empty = self._remove_empty.get()
         outcome: dict[str, Any] = {"cancelled": False}
+        # Nobody watches an automatic run: a file that is still written stays.
+        quiet = QUIET_SECONDS if scheduled else 0.0
         self._start_task(
             status,
             lambda progress, log: {
@@ -2832,7 +2837,8 @@ class SimpleOrganizerApp(tk.Tk):
                 "errors": organise_files(plans=list(plans), progress_callback=progress,
                                          log_callback=log, staging=staging,
                                          scheduled=scheduled, cancel=cancel,
-                                         remove_empty_dirs=remove_empty, outcome=outcome),
+                                         remove_empty_dirs=remove_empty, outcome=outcome,
+                                         quiet_seconds=quiet),
                 "staging": staging,
                 # Only when the run really stopped early, not when Cancel came
                 # during the last file (#111). Read after organise_files returned.

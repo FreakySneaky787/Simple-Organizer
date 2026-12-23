@@ -106,6 +106,10 @@ check("vanished file pruned from plan", all(p.source.name != "b.jpg" for p in ap
 check("duplicate group dissolved", app._scan_result.duplicate_groups == [] and not app._dup_paths)
 
 # scheduled run waits for an open dialog
+an_hour_ago = time.time() - 3600   # automatic runs wait for files changed a moment ago
+for f in FOLDER.iterdir():
+    if f.is_file():
+        os.utime(f, (an_hour_ago, an_hour_ago))
 app._scan_result = None   # a shown manual scan makes the run skip (#105)
 app._render_scan_result()
 app._schedule_enabled.set(True)
