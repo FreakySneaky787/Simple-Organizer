@@ -9,6 +9,7 @@ os.environ["APPDATA"] = str(APPDATA)
 os.environ["XDG_CONFIG_HOME"] = str(APPDATA / "xdg")
 ROOT = str(Path(__file__).resolve().parents[1])   # the repository folder
 sys.path.insert(0, ROOT)
+import sandbox; sandbox.isolate(APPDATA)   # nothing outside the temp folder, also on Linux
 
 fails: list[str] = []
 def check(name, cond, extra=""):

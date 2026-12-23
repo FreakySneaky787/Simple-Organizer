@@ -7,7 +7,7 @@ and GUI suites (`test_gui_v*.py`, drive the real app).
 py tests\run_all.py
 ```
 
-- Only temporary folders and a temporary `APPDATA` are used; your files and settings are not touched.
+- Only temporary folders are used, also for the app's own settings, rules and history (`sandbox.py`); your files and settings are not touched — on Windows and on Linux.
 - Written for **Windows** (Recycle Bin, junctions, read-only attributes, known folders).
 - The GUI suites open the app window for a few seconds — don't type while they run.
 - GitHub Actions runs them on every push (Python 3.11 and the newest Python).

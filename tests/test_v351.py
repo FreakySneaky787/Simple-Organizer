@@ -6,6 +6,7 @@ APPDATA = Path(tempfile.mkdtemp(prefix="so351_"))
 os.environ["APPDATA"] = str(APPDATA)
 ROOT = str(Path(__file__).resolve().parents[1])   # the repository folder
 sys.path.insert(0, ROOT)
+import sandbox; sandbox.isolate(APPDATA)   # nothing outside the temp folder, also on Linux
 
 fails: list[str] = []
 def check(name, cond, extra=""):

@@ -6,6 +6,7 @@ BASE = Path(tempfile.mkdtemp(prefix="so350_"))
 os.environ["APPDATA"] = str(BASE / "appdata")
 ROOT = str(__import__("pathlib").Path(__file__).resolve().parents[1])   # the repository folder
 sys.path.insert(0, ROOT)
+import sandbox; sandbox.isolate(BASE)   # nothing outside the temp folder, also on Linux
 
 import utils, organizer, rules
 from organizer import scan_folder, organise_files, commit_staging

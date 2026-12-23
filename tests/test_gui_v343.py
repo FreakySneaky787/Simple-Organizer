@@ -6,6 +6,7 @@ APPDATA = Path(tempfile.mkdtemp(prefix="so343_gui_"))
 os.environ["APPDATA"] = str(APPDATA)
 ROOT = str(__import__("pathlib").Path(__file__).resolve().parents[1])   # the repository folder
 sys.path.insert(0, ROOT)
+import sandbox; sandbox.isolate(APPDATA)   # nothing outside the temp folder, also on Linux
 import config, main, organizer
 from organizer import FilePlan, ScanResult
 

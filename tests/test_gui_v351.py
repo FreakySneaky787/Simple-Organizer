@@ -12,6 +12,7 @@ if not RESTART:
 APPDATA = Path(os.environ["APPDATA"])
 ROOT = str(Path(__file__).resolve().parents[1])   # the repository folder
 sys.path.insert(0, ROOT)
+import sandbox; sandbox.isolate(APPDATA)   # nothing outside the temp folder, also on Linux
 DATA = APPDATA / "simple_organizer"
 DATA.mkdir(parents=True, exist_ok=True)
 
