@@ -397,7 +397,9 @@ def _iter_files_recursive(
     Symlinks and junctions are never followed. /proc and /sys are
     unconditionally excluded. Category folders directly inside root are
     skipped to prevent re-processing organised files. Sub-folders that are Git
-    repositories are left alone as a whole. excluded_abs_paths: absolute
+    repositories are left alone as a whole, and so are the hidden folders
+    directly inside the home folder (.config, .ssh, AppData ...): programs
+    keep their settings and keys there. excluded_abs_paths: absolute
     directory paths (compared case-insensitively on Windows) that are always
     skipped -- used to protect the app's own folders.
     """
@@ -415,7 +417,12 @@ def _iter_files_recursive(
     dirs_visited: int                    = 0
     too_deep:     int                    = 0
     repos:        list[str]              = []
+    program_dirs: list[str]              = []
     stack:        list[tuple[str, int]]  = [(str(root.resolve()), 0)]
+    try:
+        home_key = os.path.normcase(str(Path.home().resolve()))
+    except (OSError, RuntimeError):
+        home_key = ""
 
     def log(msg: str) -> None:
         if log_callback:
@@ -468,6 +475,11 @@ def _iter_files_recursive(
                     # with a custom icon, so that is not a reason to skip.
                     if hidden and (system or not include_hidden):
                         continue
+                    if hidden and os.path.normcase(current_str) == home_key:
+                        # "Include hidden files" is about the user's files, not
+                        # about ~/.ssh or AppData.
+                        program_dirs.append(entry.name)
+                        continue
                     if entry.name in excluded_dirs:
                         continue
                     if depth == 0 and _is_category_dir(current_str, entry):
@@ -493,6 +505,10 @@ def _iter_files_recursive(
             shown = ", ".join(repos[:5]) + (" ..." if len(repos) > 5 else "")
             log(f"[SKIP]  {_plural(len(repos), 'Git repository', 'Git repositories')} "
                 f"left alone: {shown}")
+        if program_dirs:
+            shown = ", ".join(sorted(program_dirs)[:5]) + (" ..." if len(program_dirs) > 5 else "")
+            log(f"[SKIP]  {_plural(len(program_dirs), 'hidden folder', 'hidden folders')} of "
+                f"your home folder left alone -- programs keep their settings there: {shown}")
 
 
 def _iter_files_top_level(

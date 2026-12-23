@@ -337,6 +337,36 @@ if have_links:
 else:
     print("SKIP link to the file's own folder (creating symlinks needs Developer Mode on Windows)")
 
+# ---------- a recursive scan never enters the program folders of the home folder ----------
+users = fresh("users")
+home = users / "me"
+for sub in (".config/app", ".ssh", ".mozilla/firefox", "Projects/.notes", "Downloads"):
+    (home / sub).mkdir(parents=True)
+(home / ".config" / "app" / "settings.json").write_text("{}")
+(home / ".ssh" / "id_rsa").write_text("key")
+(home / ".mozilla" / "firefox" / "places.sqlite").write_text("db")
+(home / "Projects" / ".notes" / "note.txt").write_text("the user's own hidden folder")
+(home / "Downloads" / ".hidden.pdf").write_text("h")
+(home / "Downloads" / "a.pdf").write_text("a")
+real_home = Path.home
+Path.home = classmethod(lambda cls: home)   # never the real home folder
+try:
+    res = organizer.scan_folder(home, recursive=True, include_hidden=True)
+    from_above = organizer.scan_folder(users, recursive=True, include_hidden=True)
+finally:
+    Path.home = real_home
+planned = sorted(p.source.relative_to(home).as_posix() for p in res.plans)
+check("home folder with hidden files: nothing in .config, .ssh or .mozilla is planned",
+      not any(n.startswith(".") for n in planned), planned)
+check("home folder with hidden files: the user's own hidden files and folders are",
+      planned == ["Downloads/.hidden.pdf", "Downloads/a.pdf", "Projects/.notes/note.txt"], planned)
+check("home folder with hidden files: the scan says what it left alone",
+      any(".ssh" in n for n in res.notes), res.notes)
+check("scan from the folder above: the program folders are left alone too",
+      sorted(p.source.relative_to(users).as_posix() for p in from_above.plans)
+      == ["me/Downloads/.hidden.pdf", "me/Downloads/a.pdf", "me/Projects/.notes/note.txt"],
+      [p.source.relative_to(users).as_posix() for p in from_above.plans])
+
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)
 sys.exit(1 if fails else 0)
