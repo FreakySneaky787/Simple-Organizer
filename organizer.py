@@ -1378,6 +1378,24 @@ def _run_folder(data: dict) -> str:
         return parents[0]
 
 
+def _unreachable_places(data: dict) -> dict[str, str]:
+    """The folders of a history run that are not there now, as
+    {normcase'd path with a trailing separator: path}.
+
+    These are the folders the run organised: a run never removes them, so one
+    that is missing means an unplugged drive, an offline share or a renamed
+    folder. Runs without that record (older versions) only tell the drive or
+    share of their files for sure -- the folders in between may be ones that
+    an undo removed again.
+    """
+    places = data.get("folders")
+    if not (isinstance(places, list) and places and all(isinstance(f, str) for f in places)):
+        places = sorted({Path(str(m["src"])).anchor for m in data.get("moves", [])
+                         if isinstance(m, dict) and m.get("src")})
+    return {os.path.join(os.path.normcase(f), ""): f
+            for f in places if f and not os.path.isdir(f)}
+
+
 def list_undo_history(limit: int | None = None) -> list[dict]:
     """Return metadata for the undoable runs, newest first (at most limit).
 
@@ -1452,8 +1470,15 @@ def _same_file_as_moved(path: Path, entry: dict) -> bool:
         st = os.stat(path)
     except OSError:
         return True   # the move below reports the real problem
-    # 2 s: FAT and exFAT store times in 2-second steps.
-    return st.st_size == size and abs(st.st_mtime - mtime) <= 2
+    if st.st_size != size:
+        return False
+    # 2 s: FAT and exFAT store times in 2-second steps. FAT also stores local
+    # time: after a clock change (summer time) or in another time zone the same
+    # file is dated a whole number of hours earlier or later -- at most 26,
+    # the largest difference between two time zones.
+    difference = abs(st.st_mtime - mtime)
+    hours = round(difference / 3600)
+    return hours <= 26 and abs(difference - hours * 3600) <= 2
 
 
 def _follow_moves(path: Path, later: dict[str, str]) -> Path | None:
@@ -1516,10 +1541,23 @@ def _undo_run_file(
     total = len(moves)
     failed: list[dict] = []
 
+    # A folder of the run that is not there now: the drive is unplugged, the
+    # share is offline or the folder was renamed. Its files are not gone, so
+    # they stay in the history instead of being skipped like deleted files.
+    # Decided before anything is created at the old place.
+    unreachable = _unreachable_places(data)
+    reported: set[str] = set()
+
+    def unreachable_folder(path: object) -> str | None:
+        key = os.path.normcase(str(path))
+        return next((f for prefix, f in unreachable.items() if key.startswith(prefix)), None)
+
     # Folders the run removed because it had emptied them (#87).
     removed = data.get("removed_dirs")
     if isinstance(removed, list):
         for d in sorted((str(x) for x in removed), key=len):
+            if unreachable_folder(d):
+                continue
             try:
                 os.makedirs(d, exist_ok=True)
             except OSError as exc:
@@ -1543,6 +1581,18 @@ def _undo_run_file(
                 later = _later_moves(run_file)
             current = _follow_moves(dst_path, later)
             if current is None:
+                folder = unreachable_folder(src_path)
+                if folder is not None:
+                    errors.append(f"[ERROR]  {dst_path.name} not restored: the folder {folder} "
+                                  "was not found.")
+                    failed.append(entry)
+                    if folder not in reported:   # one line per folder, not per file
+                        reported.add(folder)
+                        log(f"[ERROR]  The folder {folder} was not found (drive unplugged, "
+                            "renamed or deleted?) -- its files stay in the history.")
+                    continue
+                # No error: undoing an older run may have taken the file back
+                # already (#25), and a file the user deleted cannot be restored.
                 log(f"[SKIP]  {dst_path.name} not found at {dst_path.parent} -- it was moved "
                     "or deleted outside Simple Organizer; skipping.")
                 continue
@@ -1565,6 +1615,12 @@ def _undo_run_file(
                 # possibly the one it sits in itself ("Others/Others", or
                 # "Work/Archive/Work" for a nested rule target, #104). On
                 # Windows "others" is the folder "Others" too (#102).
+                # Sub-folders the run created in it (Music/MP3, Others/X) are
+                # empty by now -- their files were restored first -- but
+                # would keep the folder from being removed.
+                below = os.path.join(os.path.normcase(str(src_path)), "")
+                _remove_created_dirs([d for d in data.get("created_dirs") or []
+                                      if os.path.normcase(str(d)).startswith(below)])
                 chain = _only_path_to(src_path, dst_path, created)
                 if chain:
                     parked = resolve_conflict(src_path.with_name(src_path.name + ".organizing"))
