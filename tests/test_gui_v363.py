@@ -1,7 +1,7 @@
 """GUI tests for the fixes from the code review of v3.6.2: a damaged rules.json
 and invalid rule entries are shown to the user, automatic runs leave files
-alone that are still written."""
-import json, os, shutil, sys, tempfile, time
+alone that are still written, and a Quit that did not happen is forgotten."""
+import json, os, shutil, sys, tempfile, threading, time
 from pathlib import Path
 
 os.environ["APPDATA"] = tempfile.mkdtemp(prefix="so363_gui_")
@@ -147,8 +147,49 @@ app._start_scan(confirmed=True)
 wait_idle()
 check("automatic scan: only the file that is at rest is organised", organised == [["older.txt"]], organised)
 
-app._quit_app()
-pump(app, 2.0, until=lambda: not app.winfo_exists())
+# ---------- Quit during a task, and a dialog is opened before the task has stopped ----------
+def alive():
+    try:
+        return bool(app.winfo_exists())
+    except Exception:   # the window was destroyed
+        return False
+
+late = (APPDATA / "late").resolve()
+late.mkdir()
+(late / "report.pdf").write_text("r")
+os.utime(late / "report.pdf", (long_ago, long_ago))
+app._folder = late
+app._approve(late)
+release = threading.Event()
+real_scan = main.scan_folder
+main.scan_folder = lambda **options: (release.wait(20), real_scan(**options))[1]
+try:
+    app._start_scan(confirmed=True)
+    pump(app, 0.2)
+    app._quit_app()                  # Quit: the app closes as soon as the scan has stopped ...
+    dialog = main._RuleDialog(app)   # ... but the Rules tab stays usable: "Add rule"
+    pump(app, 0.3)
+    release.set()
+    wait_idle()
+finally:
+    main.scan_folder = real_scan
+check("Quit during a scan, dialog opened since: the app stays open and shows the dialog",
+      alive() and bool(dialog.winfo_exists()))
+if alive():
+    dialog.destroy()
+    pump(app, 0.3)
+    del organised[:]
+    app._run_scheduled_organize(force=True)
+    wait_idle()
+check("... the Quit is forgotten: automatic runs go on", organised == [["report.pdf"]], organised)
+if alive():
+    app._start_scan(confirmed=True)
+    wait_idle()
+check("... the Quit is forgotten: the app does not close after the next task", alive())
+
+if alive():
+    app._quit_app()
+    pump(app, 2.0, until=lambda: not app.winfo_exists())
 shutil.rmtree(APPDATA, ignore_errors=True)
 print("\nFAILED:" if fails else "\nALL PASSED", fails)
 sys.exit(1 if fails else 0)

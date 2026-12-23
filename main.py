@@ -1066,6 +1066,11 @@ class SimpleOrganizerApp(tk.Tk):
         if self._overlays:
             # A dialog is open: show it, do not quit, and do not remember the
             # request -- closing the window later must still go to the tray (#110).
+            if not self._busy_flag:
+                # Nor a Quit from while a task was running, when a dialog was
+                # opened before the task had stopped: left set, it would hold
+                # back every automatic run and close the app after the next task.
+                self._quitting = self._close_requested = False
             self._show_from_background()
             self._overlays[-1].lift()
             return
